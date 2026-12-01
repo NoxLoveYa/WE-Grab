@@ -1,6 +1,7 @@
 //! Small Win32 helpers: strings, DPI, time, disk, the kill-on-close job object, explorer and the registry.
 
 pub mod desktop;
+pub mod icons;
 pub mod monitors;
 
 use std::ffi::{c_void, OsString};
