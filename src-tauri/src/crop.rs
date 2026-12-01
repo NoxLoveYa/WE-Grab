@@ -162,7 +162,7 @@ pub fn icon_free_rect(mon_w: i32, mon_h: i32, icons_local: &[Rect], pad: i32) ->
     // Feasibility is monotonic in w: search the largest even w = 2k.
     let (mut lo, mut hi) = (1, floor_even(mon_w) / 2);
     if hi < 1 || grid.feasible(2, true).is_empty() {
-        let w = 2.min(mon_w.max(2));
+        let w = 2;
         return IconCrop::Crop {
             rect: Rect::new(0, 0, w, height_for(w, mon_w, mon_h)),
             fraction: w as f32 / mon_w.max(1) as f32,

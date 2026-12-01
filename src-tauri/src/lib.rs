@@ -1,5 +1,7 @@
+pub mod capture;
 pub mod crop;
 pub mod error;
+pub mod pacer;
 pub mod we;
 pub mod win;
 

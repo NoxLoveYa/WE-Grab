@@ -130,3 +130,168 @@ fn icons() {
         }
     }
 }
+
+mod capture_helpers {
+    use super::Rect;
+
+    /// Mean luma (BT.709) over a 64x36 grid of a BGRA frame.
+    pub fn mean_luma(bgra: &[u8], w: usize, h: usize) -> f64 {
+        let (gx, gy) = (64usize, 36usize);
+        let mut sum = 0.0;
+        for j in 0..gy {
+            for i in 0..gx {
+                let (x, y) = ((i * w + w / 2) / gx, (j * h + h / 2) / gy);
+                let p = &bgra[(y * w + x) * 4..];
+                sum += 0.2126 * p[2] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[0] as f64;
+            }
+        }
+        sum / (gx * gy) as f64
+    }
+
+    /// Hash of every byte, 8 at a time: tells two frames apart even when a few pixels moved.
+    pub fn full_hash(buf: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let (chunks, rest) = buf.as_chunks::<8>();
+        for c in chunks {
+            h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 29;
+        }
+        for &b in rest {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Downscales a BGRA frame to `out_w` wide, draws outlines (monitor-local rects) and writes a PNG.
+    pub fn save_png(bgra: &[u8], w: usize, h: usize, out_w: u32, overlays: &[(Rect, [u8; 3])], path: &std::path::Path) {
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for p in bgra.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
+        let img = image::RgbImage::from_raw(w as u32, h as u32, rgb).expect("rgb buffer size");
+        let out_h = (out_w as u64 * h as u64 / w as u64) as u32;
+        let mut small = image::imageops::resize(&img, out_w, out_h, image::imageops::FilterType::Triangle);
+        let s = out_w as f64 / w as f64;
+        for (r, color) in overlays {
+            let (x0, y0) = ((r.x as f64 * s) as i64, (r.y as f64 * s) as i64);
+            let (x1, y1) = (((r.x + r.w) as f64 * s) as i64 - 1, ((r.y + r.h) as f64 * s) as i64 - 1);
+            let mut put = |x: i64, y: i64| {
+                if x >= 0 && y >= 0 && (x as u32) < out_w && (y as u32) < out_h {
+                    small.put_pixel(x as u32, y as u32, image::Rgb(*color));
+                }
+            };
+            for t in 0..2 {
+                for x in x0..=x1 {
+                    put(x, y0 + t);
+                    put(x, y1 - t);
+                }
+                for y in y0..=y1 {
+                    put(x0 + t, y);
+                    put(x1 - t, y);
+                }
+            }
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        small.save(path).expect("save png");
+    }
+}
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn capture_1s_each_monitor() {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use capture_helpers::{full_hash, mean_luma, save_png};
+    use we_grab_lib::capture::{FrameRef, Session, SessionOpts, Shared};
+    use we_grab_lib::crop::to_capture_space;
+    use we_grab_lib::pacer::run_pacer;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    win::ensure_dpi_aware();
+    let expect_anim = std::env::var("WEGRAB_EXPECT_ANIMATION").as_deref() == Ok("1");
+    let mons = monitors::enumerate();
+    let d = desktop::discover().expect("discover desktop");
+    let install = we::find_install(d.we_pid).expect("WE install");
+    let cfg_meta = || {
+        let m = std::fs::metadata(&install.config).expect("config.json metadata");
+        (m.len(), m.modified().expect("mtime"))
+    };
+    let cfg_before = cfg_meta();
+    let fg_before = unsafe { GetForegroundWindow() };
+    let out_dir = std::env::temp_dir().join("wegrab-check");
+
+    // Icon overlay for the check image (primary monitor only carries icons).
+    let scan = d.listview.map(|l| icons::icon_rects(l, 2000));
+
+    for m in &mons {
+        let shared = Shared::new(Arc::new(AtomicBool::new(false)));
+        let session = Session::start(&SessionOpts { target_hwnd: d.target.hwnd, min_interval: None }, shared.clone())
+            .expect("start session");
+        let (fw, fh) = shared.wait_first_frame(Duration::from_secs(3)).expect("first frame");
+        let crop = to_capture_space(m.rect, d.target.rect, fw, fh).expect("crop");
+        assert_eq!((crop.w, crop.h), (m.rect.w, m.rect.h), "crop must be the whole monitor");
+        shared.set_crop(crop);
+
+        let (tx, rx) = crossbeam_channel::bounded::<FrameRef>(shared.pool_cap());
+        let sh: &Shared = &shared;
+        let (mut received, mut min_luma, mut luma_sum) = (0u64, f64::MAX, 0.0);
+        let mut distinct = HashSet::new();
+        let mut last: Option<FrameRef> = None;
+        let started = std::time::Instant::now();
+        let stats = std::thread::scope(|s| {
+            let pacer = s.spawn(move || run_pacer(sh, 30, 30, tx, |_, _| {}));
+            for f in rx.iter() {
+                assert_eq!(f.buf.len(), (m.rect.w * m.rect.h * 4) as usize, "buffer length");
+                let l = mean_luma(&f.buf, m.rect.w as usize, m.rect.h as usize);
+                min_luma = min_luma.min(l);
+                luma_sum += l;
+                distinct.insert(full_hash(&f.buf));
+                received += 1;
+                last = Some(f);
+            }
+            pacer.join().expect("pacer thread")
+        })
+        .expect("pacer");
+        let elapsed = started.elapsed();
+        let cap = shared.stats();
+        session.stop().expect("stop session");
+
+        println!(
+            "M{}: received={received} sent={} repeated={} late={} in {elapsed:?}\n    wgc: published={} dropped={} sampled-changes={}  distinct(full)={}  luma min={min_luma:.1} mean={:.1}",
+            m.index, stats.sent, stats.repeated, stats.late, cap.frames, cap.dropped, cap.changes, distinct.len(),
+            luma_sum / received.max(1) as f64
+        );
+
+        assert_eq!(received, 30, "exactly 30 frames");
+        assert_eq!(stats.sent, 30);
+        assert!(min_luma > 4.0, "frames look black (min mean luma {min_luma:.2})");
+        if expect_anim {
+            assert!(distinct.len() >= 2, "WEGRAB_EXPECT_ANIMATION=1 but all 30 frames were identical");
+        } else {
+            println!("    (animation not required: {} distinct frame hash(es))", distinct.len());
+        }
+
+        // Check image: monitor frame, plus the icon crop (red) and the padded icons (green) on icon monitors.
+        let frame = last.expect("a frame");
+        let mut overlays = Vec::new();
+        if let Some(scan) = scan.as_ref().filter(|_| d.icons_visible) {
+            let local = icons_local(m.rect, &scan.rects);
+            let pad = (6.0 * m.dpi as f64 / 96.0).round() as i32;
+            for r in &local {
+                overlays.push((Rect::new(r.x - pad, r.y - pad, r.w + 2 * pad, r.h + 2 * pad), [0, 255, 0]));
+            }
+            if let IconCrop::Crop { rect, .. } = icon_free_rect(m.rect.w, m.rect.h, &local, pad) {
+                overlays.push((rect, [255, 0, 0]));
+            }
+        }
+        let path = out_dir.join(format!("M{}.png", m.index));
+        save_png(&frame.buf, m.rect.w as usize, m.rect.h as usize, 800, &overlays, &path);
+        println!("    saved {}", path.display());
+    }
+
+    assert_eq!(unsafe { GetForegroundWindow() }, fg_before, "the foreground window changed during capture");
+    assert_eq!(cfg_meta(), cfg_before, "WE config.json changed during capture");
+}
