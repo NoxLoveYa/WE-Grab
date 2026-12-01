@@ -1,5 +1,6 @@
 pub mod crop;
 pub mod error;
+pub mod we;
 pub mod win;
 
 use tauri::{AppHandle, Manager};

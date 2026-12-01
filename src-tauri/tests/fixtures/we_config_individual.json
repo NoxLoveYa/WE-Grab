@@ -1,0 +1,23 @@
+{
+  "?installdirectory": "C:\\Games\\Steam\\steamapps\\common\\wallpaper_engine",
+  "Tester": {
+    "general": {
+      "user": {
+        "monitormap": {
+          "//?/DISPLAY#ABC1234#1&1&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}": { "location": 1 },
+          "//?/DISPLAY#DEF5678#1&1&0&UID2#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}": { "location": 0 }
+        },
+        "playbackmaximized": "pause",
+        "playbackfullscreen": "stop"
+      },
+      "wallpaperconfig": {
+        "layout": 1,
+        "profile": null,
+        "selectedwallpapers": {
+          "Monitor0": { "file": "C:/Games/Steam/steamapps/workshop/content/431960/111/zero/scene.pkg" },
+          "Monitor1": { "file": "C:/Games/Steam/steamapps/workshop/content/431960/222/one/scene.pkg" }
+        }
+      }
+    }
+  }
+}

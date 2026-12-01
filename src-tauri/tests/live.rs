@@ -4,6 +4,7 @@
 //! They only READ: window enumeration, config reads. They never move windows, send input or write WE's config.
 
 use we_grab_lib::crop::Rect;
+use we_grab_lib::we;
 use we_grab_lib::win::{self, desktop, monitors};
 
 #[test]
@@ -34,6 +35,22 @@ fn layout() {
         "target   hwnd={:#x} kind={:?} rect=({},{},{},{}) we_pid={:?}",
         d.target.hwnd, d.target.kind, d.target.rect.x, d.target.rect.y, d.target.rect.w, d.target.rect.h, d.we_pid
     );
+
+    // Wallpaper Engine: install, config, titles, playback.
+    let install = we::find_install(d.we_pid).expect("Wallpaper Engine install not found");
+    println!("we       dir={} config={}", install.dir.display(), install.config.display());
+    let cfg = we::read_config(&install.config).expect("read WE config");
+    println!("config   user={} fps={:?} selected={:?}", cfg.user, cfg.fps, cfg.selected);
+    println!("         locations={:?}", cfg.locations);
+    println!("playback maximized={} fullscreen={} focus={}", cfg.playback.maximized, cfg.playback.fullscreen, cfg.playback.focus);
+    for w in we::playback_warnings(&cfg.playback) {
+        println!("  warning: {w}");
+    }
+    for m in &mons {
+        let info = we::wallpaper_for(&cfg, m, &mons).unwrap_or_else(|| panic!("no wallpaper for M{}", m.index));
+        println!("title    M{} = {:?} (type {:?})\n         file={}", m.index, info.title, info.kind, info.file);
+        assert!(!info.title.trim().is_empty(), "wallpaper title must not be empty");
+    }
 
     // Always: the invariants that hold on any layout.
     assert!(!mons.is_empty(), "no monitors");
