@@ -4,7 +4,7 @@ WE-Grab is a small Windows desktop app. It captures Wallpaper Engine's live rend
 monitor's native resolution without touching the user's screen. It saves a still or a clip in a chosen format and
 folder.
 
-This plan is the only input for the dev agent. Every decision below is final unless marked **open**.
+This is the design document the app was built from. Every decision below was final when it was written; where the code has moved on (the bundle identifier, the license, the ffmpeg build, portable mode, the stricter output-folder rules), the code and the README are authoritative.
 
 ---
 
@@ -12,7 +12,7 @@ This plan is the only input for the dev agent. Every decision below is final unl
 
 | Topic | Decision |
 |---|---|
-| Stack | Tauri 2 + React 19 + Vite 7 + TypeScript 5 + zustand 5. The look and structure are copied from `the reference app` (§4). |
+| Stack | Tauri 2 + React 19 + Vite 7 + TypeScript 5 + zustand 5. The look and structure follow a reference Tauri app's title bar and components (§4). |
 | Capture | Crate `windows-capture = "=2.0.1"` (NiiightmareXD, MIT, edition 2024, uses `windows 0.62`). One Windows.Graphics.Capture (WGC) session on the **Progman** window, `Bgra8`, no border, no cursor. Each monitor is cropped on the GPU with `CopySubresourceRegion` into a cached staging texture. |
 | Pacing | A pacer thread ticks by wall clock at the target fps. On each tick it sends an `Arc` to the newest frame. Repeats cost nothing and drops happen on their own, so the output frame count is exactly `duration × fps`. |
 | Clip pipeline | Two stages. **Stage 1** (live) pipes raw `bgr0` frames over stdin to ffmpeg, which writes a lossless temp file (`libx264rgb -qp 0 -preset ultrafast`, MKV). **Stage 2** (offline) builds the final file: scale, seamless loop with `xfade`, two-pass GIF palette and the final codec. |
@@ -20,8 +20,8 @@ This plan is the only input for the dev agent. Every decision below is final unl
 | Icon crop | Icon rects come from **UI Automation** on `SysListView32`. This is the documented cross-process way: no `VirtualAllocEx`/`WriteProcessMemory` into explorer, so antivirus doesn't flag it as injection. The app then finds the largest rectangle with the monitor's aspect ratio that avoids every icon (exact candidate-edge search plus binary search). A monitor without icons is reported "clean". |
 | Lossless format | **FFV1** in MKV: level 3, intra-only, CRC on each slice, RGB `bgr0`. It is frame-exact, archival (RFC 9043) and editable. `libx264rgb -qp 0` is used only for the internal temp file, because it is fast. |
 | ffmpeg | gyan.dev **ffmpeg 9.1 "essentials"** static build, **GPLv3**: it includes libx264, libvpx and libwebp. The pinned zip SHA-256 is `b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd`. It ships as a Tauri `externalBin` named `binaries/ffmpeg-x86_64-pc-windows-msvc.exe`, which is git-ignored and fetched by `scripts/fetch-ffmpeg.ps1`. Rust spawns it with `std::process::Command`, not plugin-shell. |
-| UI | reference app title bar with brand, status, Settings and the primary **Capture/Record** button. A monitor panel shows live thumbnails at 4 fps, laid out like Windows display settings. An output panel holds Still/Clip, format, quality, duration, fps, size, loop, icon crop and folder. The footer shows progress and toasts. |
-| Settings | Stored in `%APPDATA%\io.github.noxloveya.wegrab\settings.json` and written by Rust. The folder picker is `tauri-plugin-dialog`. |
+| UI | Reference-app title bar with brand, status, Settings and the primary **Capture/Record** button. A monitor panel shows live thumbnails at 4 fps, laid out like Windows display settings. An output panel holds Still/Clip, format, quality, duration, fps, size, loop, icon crop and folder. The footer shows progress and toasts. |
+| Settings | Stored in `%APPDATA%\io.github.noxloveya.wegrab\settings.json` (or `<exe dir>\data\settings.json` in portable mode) and written by Rust. The folder picker is `tauri-plugin-dialog`. |
 
 ---
 
@@ -40,9 +40,9 @@ This plan is the only input for the dev agent. Every decision below is final unl
    ffmpeg missing or failed, disk full.
 6. File name `<wallpaper-title>_<monitor>_<timestamp>.<ext>`, sanitized. The output folder is persisted.
 7. ffmpeg is bundled as a sidecar, fetched and verified by a script, and git-ignored.
-8. Not wanted: an install-to-another-app button. No tray or autostart.
+8. Not wanted: tray or autostart.
 
-### Facts found on this PC (Windows 11 24H2 or newer, two 2560×1440 monitors)
+### Facts found on the development machine (Windows 11 24H2 or newer, two 2560×1440 monitors)
 
 - Window tree: `Progman "Program Manager"` covers the whole virtual desktop, rect `(-2560,0)-(2560,1440)`. Its
   children are `SHELLDLL_DefView > SysListView32` (the icons) and `WorkerW`. The `WorkerW` holds windows owned by
@@ -52,19 +52,19 @@ This plan is the only input for the dev agent. Every decision below is final unl
   **Progman works**. It returns the DWM-composed desktop, excludes other apps' windows and includes desktop icons.
 - WE frames arrive unevenly, about 50 fps, with gaps when nothing changes.
 - WE config: `<install>\config.json`.
-  - The top-level key `"?installdirectory"` holds the install path. The other top-level keys are users, here
+  - The top-level key `"?installdirectory"` holds the install path. The other top-level keys are users, for example
     `"Tester"`.
-  - `<user>.general.wallpaperconfig.layout` is `2` here (clone). `<user>.general.wallpaperconfig.selectedwallpapers`
+  - `<user>.general.wallpaperconfig.layout` is `2` in the clone layout. `<user>.general.wallpaperconfig.selectedwallpapers`
     is `{ "Monitor0": { "file": "C:/…/workshop/content/431960/1234567890/scene.pkg" } }`.
   - Playback settings live in **`<user>.general.user`**, not in `general`. Their values are `"run"`, `"pause"` or
     `"stop"`. Keys: `playbackmaximized`, `playbackfullscreen`, `playbackfocus`, `playbackother` (may be absent),
-    `fps` (60 here) and `monitormap`.
+    `fps` (for example 60) and `monitormap`.
   - `monitormap` is keyed by monitor device path with `/` instead of `\`, for example
     `//?/DISPLAY#ABC1234#1&1&0&UID1#{e6f07b5f-…}`. Each entry has `location`, `absx`, `absy`, `relx` and
-    `rely`. Here the primary has `location: 0` and the secondary (left) has `location: 1`, so `location` is the `N`
+    `rely`. In the clone layout the primary has `location: 0` and the secondary (left) has `location: 1`, so `location` is the `N`
     in `MonitorN` (§8.3).
 - Toolchain: rustc 1.100.1, node 22.23, npm 10.9. windows-capture 2.0.1 needs Rust ≥ 1.85 (edition 2024).
-- reference app resolved versions: tauri 2.12.2, @tauri-apps/api 2.12.2, react 19.3, vite 7.3, zustand 5.0.15,
+- Reference-app resolved versions: tauri 2.12.2, @tauri-apps/api 2.12.2, react 19.3, vite 7.3, zustand 5.0.15,
   windows 0.62.2.
 
 ### Non-goals
@@ -151,7 +151,8 @@ the "Encoding" phase.
 
 ```
 WE-Grab\
-├─ PLAN.md                         (this file)
+├─ docs/PLAN.md                    (this file)
+├─ LICENSE                         (GPL-3.0)
 ├─ README.md
 ├─ .gitignore
 ├─ .gitattributes                  (*.ps1 text eol=crlf; * text=auto)
@@ -166,12 +167,12 @@ WE-Grab\
 │  └─ verify.ps1                   (unit tests + live tests + build check)
 ├─ tools/                          (git-ignored: ffprobe.exe for tests)
 ├─ src/
-│  ├─ main.tsx                     (copy from reference app)
+│  ├─ main.tsx                     (copy from the reference app)
 │  ├─ App.tsx
 │  ├─ api.ts
 │  ├─ store.ts
 │  ├─ format.ts                    (format metadata, defaults, size/estimate math — pure)
-│  ├─ styles.css                   (reference app styles, trimmed + WE-Grab additions)
+│  ├─ styles.css                   (reference-app styles, trimmed + WE-Grab additions)
 │  └─ components/
 │     ├─ TitleBar.tsx              (adapted)
 │     ├─ Popover.tsx               (verbatim copy)
@@ -193,7 +194,7 @@ WE-Grab\
    ├─ capabilities/default.json
    ├─ icons/                       (generated by `npm run tauri icon app-icon.svg`)
    ├─ binaries/                    (git-ignored: ffmpeg-x86_64-pc-windows-msvc.exe, .ffmpeg-version)
-   ├─ licenses/                    (committed: ffmpeg-LICENSE.txt, ffmpeg-build-README.txt, NOTICE.txt)
+   ├─ licenses/                    (committed: ffmpeg-LICENSE.txt, NOTICE.txt; the dev fetch also writes an ignored ffmpeg-build-README.txt)
    ├─ tests/
    │  ├─ fixtures/we_config.json   (anonymized copy of the structure in §1)
    │  ├─ fixtures/libraryfolders.vdf
@@ -221,11 +222,11 @@ WE-Grab\
 
 ---
 
-## 4. Scaffold from reference app
+## 4. Scaffold from the reference app
 
-Read reference app; do not modify it. Copy or adapt as follows.
+Read the reference app; do not modify it. Copy or adapt as follows.
 
-| reference app file | WE-Grab file | Action |
+| Reference-app file | WE-Grab file | Action |
 |---|---|---|
 | `package.json` | same | Set name `we-grab`, version `0.1.0`. Add `@tauri-apps/plugin-dialog ^2`. Add scripts `"pretauri"` and `"fetch-ffmpeg"` (§5.2). |
 | `index.html` | same | Title `WE-Grab`. |
@@ -461,7 +462,7 @@ Keep `src-tauri/binaries/.gitkeep` committed so the folder exists.
 - **Why GPL:** libx264 is GPL. The LGPL alternative (BtbN lgpl) has no x264, so MP4 would need `h264_mf`, which gives
   lower and hardware-dependent quality.
 - **Consequence:** WE-Grab runs ffmpeg as a separate program over pipes and does not link it. That counts as "mere
-  aggregation", so WE-Grab's own code can use any license (**open:** the owner picks one, MIT suggested). Anyone who
+  aggregation", so WE-Grab's own code is not bound by ffmpeg's license (decided: WE-Grab is GPL-3.0-or-later). Anyone who
   *distributes* WE-Grab with ffmpeg.exe must:
   1. ship the GPLv3 text, as `licenses/ffmpeg-LICENSE.txt` (copied from the zip);
   2. state that ffmpeg is GPLv3 and where its source is (About modal and README);
@@ -472,6 +473,7 @@ Keep `src-tauri/binaries/.gitkeep` committed so the folder exists.
 - Credit text, used in About and README: "This app bundles FFmpeg 9.1 (https://ffmpeg.org), built by Gyan Doshi
   (https://www.gyan.dev/ffmpeg/builds/), licensed under GPLv3. It includes x264, libvpx and libwebp. Source:
   https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz; build configuration: licenses/ffmpeg-build-README.txt."
+- **Release builds.** Releases ship a minimal custom ffmpeg built from source in GitHub Actions (libx264, libvpx and libwebp plus the built-in encoders) instead of gyan's build; the exact source and build configuration are attached to each GitHub release. The credit text in About, NOTICE and README says so generically. The gyan build above is what `scripts/fetch-ffmpeg.ps1` downloads for local development.
 - Installer size grows by roughly the size of `ffmpeg.exe` (on the order of 100 MB uncompressed; the fetch script
   prints the exact size).
 
@@ -512,7 +514,7 @@ pub fn locate() -> Result<PathBuf, AppError>
 
 Search order:
 
-1. env `WEGRAB_FFMPEG` (tests and simulation);
+1. env `WEGRAB_FFMPEG` (tests and simulation; honoured in debug builds only, release builds ignore it);
 2. `current_exe().parent()/ffmpeg.exe`. Tauri copies `externalBin` there, without the target triple, in both
    `tauri dev` (`target/debug/`) and the installed app;
 3. debug builds only (`cfg!(debug_assertions)`): `env!("CARGO_MANIFEST_DIR")/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`.
@@ -694,7 +696,7 @@ User-facing messages (exact text):
 | CaptureFailed | "Desktop capture failed: {detail}" |
 | NoFrames | "No frames came from the desktop for 3 s. Is the screen off or locked?" |
 | DisplayChanged | "The display layout changed during capture. Press Refresh and try again." |
-| FfmpegMissing | "The bundled ffmpeg is missing. Reinstall WE-Grab (dev: npm run fetch-ffmpeg)." |
+| FfmpegMissing | "ffmpeg.exe is missing next to we-grab.exe. Reinstall or re-extract WE-Grab." (debug builds add a `npm run fetch-ffmpeg` hint) |
 | FfmpegFailed | "ffmpeg failed: {first stderr line}"; `detail` holds the last 20 stderr lines |
 | DiskFull | "Not enough disk space on {drive}: need about {X} GB, {Y} GB free." |
 | Busy | "A capture is already running." |
@@ -709,13 +711,13 @@ pub fn local_timestamp() -> String          // GetLocalTime → "YYYYMMDD-HHMMSS
 pub fn free_bytes(path: &Path) -> io::Result<u64>   // GetDiskFreeSpaceExW on the path (or its nearest existing ancestor)
 pub fn kill_on_close_job() -> &'static HANDLE         // OnceLock; CreateJobObjectW + JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 pub fn assign_to_job(child: &std::process::Child)
-pub fn reveal_in_explorer(path: &Path) -> io::Result<()>  // Command::new("explorer").raw_arg(format!("/select,\"{}\"", p))
-pub fn open_dir(path: &Path) -> io::Result<()>            // Command::new("explorer").arg(path)
+pub fn reveal_in_explorer(path: &Path) -> io::Result<()>  // SHParseDisplayName + SHOpenFolderAndSelectItems (no command line)
+pub fn open_dir(path: &Path) -> io::Result<()>            // Command::new("explorer").arg(path); the path must be an existing folder
 pub fn process_image_path(pid: u32) -> Option<PathBuf>    // OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + QueryFullProcessImageNameW
 pub fn reg_string(root: HKEY, sub: &str, value: &str) -> Option<String> // RegGetValueW RRF_RT_REG_SZ
 ```
 
-`explorer /select` needs `raw_arg`: explorer does not follow the usual argument quoting.
+The reveal goes through the shell API rather than `explorer /select,"…"`: explorer does not follow the usual argument quoting, and a path must never be able to act as an option. The UI never passes a path to open: `reveal` shows the last finished job's output (kept in `AppState`), and `open_dir` opens the saved output folder. Output folders must be absolute local paths (no relative, no `\\` / UNC), checked when settings are saved and when a job starts.
 
 **`win/desktop.rs`**
 
@@ -745,7 +747,7 @@ Store HWNDs as `isize` so the structs are `Send`. Steps:
 5. `icons_visible = listview.is_some() && IsWindowVisible(listview)`.
 6. Target:
    - If the WPE host (`GetAncestor(wpe, GA_PARENT)`) is a child of Progman, or there is no WPE: target = Progman.
-     This is the layout proven on this PC.
+     This is the layout proven on Windows 11 24H2 or newer.
    - If the host is a top-level `WorkerW`: target = that WorkerW. It is top-level and therefore capturable, and it
      excludes icons, so every monitor reports "clean".
    - `target.rect = GetWindowRect(target)`.
@@ -842,7 +844,7 @@ pub fn wallpaper_for(cfg: &WeConfig, mon: &Monitor, all: &[Monitor]) -> Option<W
 2. `cfg.selected.get(n)`. If absent and `selected.len() == 1`, use that single entry. This covers clone and span
    layouts, where only `Monitor0` exists.
 
-The `location` mapping is a **heuristic**, verified only for the clone layout on this PC (§15).
+The `location` mapping is a **heuristic**, verified only for the clone layout (§15).
 
 ```rust
 pub fn playback_warnings(p: &Playback) -> Vec<String>
@@ -870,7 +872,7 @@ pub fn to_capture_space(mon: Rect, target: Rect, frame_w: u32, frame_h: u32) -> 
 4. Error `DisplayChanged` if the result is empty.
 
 ```rust
-pub enum IconCrop { Clean, Crop { rect: Rect, fraction: f32 } }   // rect is monitor-local; fraction = rect.w / mon.w
+pub enum IconCrop { Clean, Crop { rect: Rect, fraction: f32 }, Covered }   // rect is monitor-local; fraction = rect.w / mon.w; Covered = not even 2x2 px is free
 pub fn icon_free_rect(mon_w: i32, mon_h: i32, icons_local: &[Rect], pad: i32) -> IconCrop
 ```
 
@@ -893,7 +895,7 @@ Unit tests:
 - scale factor 1.5 mismatch;
 - no icons → `Clean`;
 - a column of icons on the left 120 px → crop starts at x ≥ 120 with aspect within 1 px;
-- a fully covered monitor → tiny rect, `fraction < 0.1`;
+- a fully covered monitor → `Covered` (a job then captures the whole monitor and warns);
 - even sizes are always even.
 
 ### 8.5 `capture.rs`
@@ -1105,7 +1107,7 @@ pub fn stop(h: PreviewHandle)
   - Emit `preview-frame` `{ monitorId, dataUrl: "data:image/jpeg;base64,…", width, height, changed }`.
   - `changed` = the sample hash differs from that monitor's previous one.
 - If the frame size differs from the size at start: emit `desktop-changed` and stop (`ctl.stop()`).
-- Expected cost: about 2 × (2560×1440) box reads every 250 ms. Target **≤ 3 % total CPU** on this PC (§12).
+- Expected cost: about 2 × (2560×1440) box reads every 250 ms. Target **≤ 3 % total CPU** on the development machine (§12).
 
 ### 8.9 `settings.rs` and `naming.rs`
 
@@ -1147,7 +1149,8 @@ pub fn sanitize(title: &str) -> String
 2. Collapse repeated `-` or `_`, then trim `-`, `.` and spaces at both ends.
 3. Truncate to 80 chars on a char boundary.
 4. If the result is empty, use `wallpaper`.
-5. If it is a reserved name (`CON PRN AUX NUL COM1-9 LPT1-9`, case-insensitive), prefix `_`.
+
+Reserved device names (`CON`, `NUL`, …) need no rule: the title is only ever one part of `{title}_M{n}_{ts}`.
 
 ```rust
 pub fn file_stem(title: &str, monitor_index: u32, ts: &str) -> String   // "{title}_M{index}_{ts}"
@@ -1194,8 +1197,8 @@ the main thread and would freeze the window.
 #[tauri::command] pub async fn cancel_job(state: State<'_, AppState>) -> Result<(), AppError>
 #[tauri::command] pub async fn get_settings(app: AppHandle) -> Result<Settings, AppError>   // fills out_dir default
 #[tauri::command] pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), AppError>
-#[tauri::command] pub async fn reveal(path: String) -> Result<(), AppError>
-#[tauri::command] pub async fn open_dir(path: String) -> Result<(), AppError>              // create_dir_all first
+#[tauri::command] pub async fn reveal() -> Result<(), AppError>                  // the last finished output file
+#[tauri::command] pub async fn open_dir() -> Result<(), AppError>                        // the saved out_dir; create_dir_all first
 #[tauri::command] pub async fn open_licenses(app: AppHandle) -> Result<(), AppError>       // resource_dir()/licenses
 ```
 
@@ -1203,7 +1206,7 @@ the main thread and would freeze the window.
 1. `win::ensure_dpi_aware()`.
 2. Delete `%TEMP%\we-grab\job-*`, which only exist after a crash; single-instance guarantees no live job.
 3. Builder:
-   - `.plugin(tauri_plugin_single_instance::init(...show_main))` in release only, as in reference app;
+   - `.plugin(tauri_plugin_single_instance::init(...show_main))` in release only, as in the reference app;
    - `.plugin(tauri_plugin_dialog::init())`;
    - `.manage(AppState::default())`;
    - `.setup(show_main)`;
@@ -1277,8 +1280,8 @@ export const api = {
   cancelJob: () => invoke<void>("cancel_job"),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  reveal: (path: string) => invoke<void>("reveal", { path }),
-  openDir: (path: string) => invoke<void>("open_dir", { path }),
+  reveal: () => invoke<void>("reveal"),
+  openDir: () => invoke<void>("open_dir"),
   openLicenses: () => invoke<void>("open_licenses"),
   onPreview: (cb: (f: PreviewFrame) => void) => listen<PreviewFrame>("preview-frame", (e) => cb(e.payload)),
   onDesktopChanged: (cb: () => void) => listen("desktop-changed", () => cb()),
@@ -1289,7 +1292,7 @@ export const api = {
 Errors from `invoke` arrive as the serialized `AppError` object. `fail()` reads `.message`, or uses `String(e)` for
 non-objects.
 
-### 10.2 `store.ts` (zustand, reference app pattern)
+### 10.2 `store.ts` (zustand, reference-app pattern)
 
 State:
 - `settings: Settings | null`, `desktop: DesktopState | null`;
@@ -1325,8 +1328,8 @@ Rules:
   - done:
     1. `running=false`, `job=null`.
     2. `warnings = e.warnings`.
-    3. `say("Saved <file name> · <size>", {label:"Show in folder", run: () => api.reveal(e.path)})`.
-    4. If `openWhenDone`, `api.reveal(e.path)`.
+    3. `say("Saved <file name> · <size>", {label:"Show in folder", run: () => api.reveal()})`.
+    4. If `openWhenDone`, `api.reveal()`.
     5. Restart the preview.
   - failed → `error`, then restart the preview.
   - cancelled → `say("Cancelled")`, then restart the preview.
@@ -1343,7 +1346,7 @@ Rules:
 
 ### 10.4 Components
 
-**TitleBar** (adapted from reference app):
+**TitleBar** (adapted from the reference app):
 - `.brand`: dot (`live` while `running`), name **WE-Grab**, status `Idle` / `Capturing` / `Encoding` / `Saving`
   (uppercase `.status`, `.live-text` while running).
 - `.actions`:
@@ -1369,7 +1372,7 @@ Rules:
   `{wallpaper.title} · {kind}` + ` · {n} icons → crop {w}×{h} ({pct}%)` or ` · no desktop icons`.
 - While running: tiles are disabled, and the selected tile shows the overlay text `Recording…`.
 
-**OutputPanel**: `section.panel` containing `.params` (grid, reused from reference app):
+**OutputPanel**: `section.panel` containing `.params` (grid, reused from the reference app):
 1. `Segmented` Still | Clip (`kind`).
 2. `Select` Format, with options filtered by kind.
 3. The quality control for the format: `Slider` (JPG/WebP quality, CRF), the WebP "Lossless" switch, GIF colours
@@ -1384,7 +1387,7 @@ Rules:
 6. `FolderField`: a read-only `input` with the path, ghost buttons **Browse…** and **Open** (`Icon folder`).
 7. `small.estimate`: the line from `estimate()`. A GIF warning appears in `--warn` when `w > 960`.
 
-All controls are disabled while running. Double-clicking a slider resets it to the default (reference app pattern).
+All controls are disabled while running. Double-clicking a slider resets it to the default (reference-app pattern).
 
 **Slider**: `({label, value, min, max, step, unit, format?, onChange, def})` renders a `<label><span>{label}<b>{v}</b></span><input type=range style={{"--p": pct}}/></label>`.
 Extract the markup from `FilterCard.tsx`.
@@ -1394,7 +1397,7 @@ Extract the markup from `FilterCard.tsx`.
 **JobFooter**: in `footer.footer`. While running it shows `span.label` with the phase, `small` with
 `{elapsed s} · frame {frames}/{framesTotal}{late>0 ? " · {late} late" : ""}`, and `.progress > div` at width
 `percent%`; `indeterminate` while preparing. While idle it shows `small` with the estimate. `<Toast/>` stays here, as
-in reference app.
+in the reference app.
 
 **Banners** in `App.tsx`, above the panels, reusing `.banner.error` and `.banner.warn`:
 - `ffmpegError` (error);
@@ -1499,12 +1502,12 @@ info: "M8 7.5V11M8 5v.01M8 1.5a6.5 6.5 0 110 13 6.5 6.5 0 010-13z",
 | App closed during job | `ExitRequested` → cancel, kill ffmpeg, delete temp and partial. The Job Object kills ffmpeg even on a crash. |
 | Stale temp after crash | Deleted at startup. |
 | Window hidden or minimized | Preview stops. CPU ≈ 0. |
-| Title with emoji or reserved name | `sanitize`. |
+| Title with emoji or odd characters | `sanitize`. |
 | WE config unreadable | Titles become `null` → file name uses `wallpaper`. Capture still works. |
 
 ---
 
-## 12. Verification plan (the dev runs it, no owner needed)
+## 12. Verification plan (the dev runs it, nothing manual)
 
 These tests only *read* the screen. They never press keys, move windows, minimize, or touch WE. That keeps them within
 the brief's "no disturbance" rule.
@@ -1518,7 +1521,7 @@ the brief's "no disturbance" rule.
   - `parse_progress_line` on a captured sample;
   - `classify_stderr("No space left on device")` returns `DiskFull`.
 - `job.rs` (pure helpers): output-size rules (never upscale, even), `N`/`K` math, disk estimate.
-- `naming.rs`: `sanitize` on `"Miku: Monitoring?"`, `"CON"`, `"   "`, an 120-char emoji title; `unique` collisions in
+- `naming.rs`: `sanitize` on `"Miku: Monitoring?"`, `"   "`, an 120-char emoji title; `unique` collisions in
   a temp dir.
 - `we.rs`: `tests/fixtures/we_config.json` returns user, `selected[0]`, `locations` (two device paths → 0 and 1),
   playback `run`, fps 60. `libraryfolders.vdf` returns the paths. `wallpaper_for` falls back to the single entry.
@@ -1528,8 +1531,8 @@ the brief's "no disturbance" rule.
 
 `tests/live.rs`. Each test starts with `we_grab_lib::win::ensure_dpi_aware()`.
 
-1. **`layout`** prints the monitors, the Progman rect, the WPE windows, the target and the WE titles. On this PC it
-   asserts:
+1. **`layout`** prints the monitors, the Progman rect, the WPE windows, the target and the WE titles. With
+   `WEGRAB_EXPECT_MONITORS=2` on a two-monitor setup it asserts:
    - two monitors, `(-2560,0,2560,1440)` and `(0,0,2560,1440)`;
    - the Progman rect is 5120×1440;
    - at least one WPE window, and the target is Progman;
@@ -1590,7 +1593,7 @@ Runs, stopping on the first failure:
   confirmed stopped in the log.
 - **Stage 1 at 1440p60** for 10 s: `late` ≤ 2 %. If not, apply the fallback in §15 risk 3.
 
-### 12.5 Owner acceptance (after the build; the only manual step)
+### 12.5 Manual acceptance (after the build; the only manual step)
 
 While recording, the desktop shows no yellow border, no flicker, no moved icons and no focus change. WE settings stay
 unchanged.
@@ -1601,10 +1604,10 @@ unchanged.
 
 | # | Step | Done when |
 |---|---|---|
-| 1 | Create `WE-Grab`, `git init`, scaffold per §4 and §5: package.json, vite, tsconfig, index.html, `src/` copies with a placeholder `App.tsx` showing the TitleBar only, `src-tauri` skeleton (`lib.rs`/`main.rs`/`build.rs`/manifest/conf/capabilities), `.gitignore`, `.gitattributes`, `licenses/NOTICE.txt`, temporary icons from `npm run tauri icon app-icon.svg` (simple SVG: rounded teal `#2ee6d6` monitor outline with a play triangle on `#090b0e`). | `npm install` succeeds. `npm run tauri dev` runs `pretauri` and opens the acrylic window with the reference app-style title bar. Minimize, maximize and close work. |
+| 1 | Create the repo, `git init`, scaffold per §4 and §5: package.json, vite, tsconfig, index.html, `src/` copies with a placeholder `App.tsx` showing the TitleBar only, `src-tauri` skeleton (`lib.rs`/`main.rs`/`build.rs`/manifest/conf/capabilities), `.gitignore`, `.gitattributes`, `licenses/NOTICE.txt`, temporary icons from `npm run tauri icon app-icon.svg` (simple SVG: rounded teal `#2ee6d6` monitor outline with a play triangle on `#090b0e`). | `npm install` succeeds. `npm run tauri dev` runs `pretauri` and opens the acrylic window with the reference-app-style title bar. Minimize, maximize and close work. |
 | 2 | `scripts/fetch-ffmpeg.ps1` (§6.2). | A fresh run downloads, verifies and prints `ffmpeg version 9.1…` and the size. A second run prints `present` in under 1 s. A corrupted hash makes it fail. `git status` doesn't show the exe. |
 | 3 | `error.rs`, `win/mod.rs`, `win/monitors.rs`, `win/desktop.rs`, `crop.rs` + unit tests, live test `layout`. | `cargo test` is green. `live layout` prints and passes the assertions in §12.2-1. |
-| 4 | `we.rs` + fixtures + unit tests. Extend `layout` to print titles and playback. | Unit tests are green. The live test prints the title of workshop item 1234567890 for both monitors (clone layout). |
+| 4 | `we.rs` + fixtures + unit tests. Extend `layout` to print titles and playback. | Unit tests are green. The live test prints the title of the selected workshop item for both monitors (clone layout). |
 | 5 | `win/icons.rs` + `icon_free_rect`, live test `icons`. | Prints icon rects on the primary monitor and a crop rect with the monitor's aspect (±1 px). The secondary monitor is `Clean`. |
 | 6 | `capture.rs` (Readback, pool, RecordHandler) + `pacer.rs`, live test `capture_1s_each_monitor`. | Passes on both monitors. Running with `WEGRAB_EXPECT_ANIMATION=1` passes while WE animates. |
 | 7 | `ffmpeg.rs` (locate, version, arg builders, spawn + Job Object, progress, stderr) + unit tests. `job.rs` still path + `naming.rs`. Live test `formats` for stills only. | Golden-arg tests are green. Four stills pass ffprobe. Settle the JPG `yuvj444p` fallback here. |
@@ -1631,19 +1634,19 @@ Commit after each step, using Conventional Commits.
    `WEGRAB_EXPECT_ANIMATION`.
 7. **Formats**: the table from §7 with defaults.
 8. **Tips**: WE pause settings; the 4K60 throughput note; GIF size.
-9. **Licenses**: WE-Grab license (**open**), the ffmpeg GPLv3 credit and source links (§6.1), and the release
-   checklist item "attach ffmpeg-9.1.tar.xz + build README".
+9. **Licenses**: WE-Grab's GPL-3.0-or-later notice, the ffmpeg GPL-3.0 credit and source links (§6.1), and the
+   release checklist item "attach the exact ffmpeg source and build configuration".
 
 ---
 
 ## 15. Risks and open questions
 
-1. **Capture depends on the 24H2+ desktop tree.** Progman capture is proven only here, on a recent Windows 11 build. On older builds
+1. **Capture depends on the 24H2+ desktop tree.** Progman capture is proven only on Windows 11 24H2 or newer. On older builds
    WE sits in a top-level WorkerW. The fallback targets that window, but it is untested. Microsoft could change the
    desktop host again.
 2. **MonitorN mapping.** `monitormap[path].location` as `N` is a heuristic, checked only in clone layout, where every
    monitor shows Monitor0. In "individual" layout a wrong mapping mislabels titles and file names only, never the
-   pixels. **Owner:** if you use individual layout, confirm the labels once.
+   pixels. If you use individual layout, confirm the labels once.
 3. **Throughput at high resolution and fps.** 1440p60 needs about 885 MB/s through the pipe and real-time
    x264-ultrafast-qp0; 4K60 needs about 2 GB/s. Repeated frames are measured and warned about, never silent.
    Mitigations, if step 6/8 measurements fail:
@@ -1653,11 +1656,11 @@ Commit after each step, using Conventional Commits.
 4. **Disk use of the temp file.** About 0.5 B/px/frame is an estimate; noisy particle wallpapers can exceed it. The
    free-space poll aborts cleanly.
 5. **GPL obligations** if WE-Grab is ever distributed (§6.1). The installer grows by about the size of `ffmpeg.exe`.
-   **Owner:** choose WE-Grab's own license; MIT suggested, which is compatible with aggregating GPL ffmpeg.
+   Decided: WE-Grab is GPL-3.0-or-later and ffmpeg is GPL-3.0 (§6.1).
 6. **"Pause when another app is focused".** If that WE setting is `pause`, focusing WE-Grab itself pauses the
    wallpaper. The app only warns. A "start delay" option would help but is not in the brief; offer it later if needed.
 7. **HDR displays.** With Windows HDR on, `Bgra8` capture of DWM output can look washed out or clipped. Untested; the
-   owner's HDR state is unknown.
+   HDR behaviour was not tested.
 8. **Desktop icons are part of the Progman capture.** Crop only removes them by shrinking the frame, so the output is
    smaller than native when the crop is on. The UI shows the resulting size; crop defaults to on only where icons
    exist.

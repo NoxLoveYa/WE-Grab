@@ -1,6 +1,12 @@
 WE-Grab third-party notices
 
-This app bundles FFmpeg 9.1 (https://ffmpeg.org), built by Gyan Doshi (https://www.gyan.dev/ffmpeg/builds/), licensed under GPLv3. It includes x264, libvpx and libwebp. Source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz; build configuration: licenses/ffmpeg-build-README.txt.
+WE-Grab itself is free software, licensed under the GNU General Public License, version 3 or (at your option) any
+later version. The license text is in the LICENSE file next to the app.
+
+This app bundles FFmpeg (https://ffmpeg.org), licensed under the GNU General Public License, version 3 (GPL-3.0).
+It is built from source with libx264, libvpx and libwebp, plus FFmpeg's built-in encoders. The exact source code
+and build configuration of the bundled build are attached to each GitHub release of WE-Grab. `ffmpeg -version`
+prints the configuration it was built with.
 
 WE-Grab runs ffmpeg as a separate program over pipes and does not link it.
-The GPLv3 text for ffmpeg is in licenses/ffmpeg-LICENSE.txt.
+The GPL-3.0 text is in licenses/ffmpeg-LICENSE.txt.

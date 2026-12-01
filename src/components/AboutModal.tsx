@@ -34,10 +34,13 @@ export function AboutModal() {
           input is sent and no Wallpaper Engine setting is changed.
         </p>
         <p>
-          This app bundles <b>FFmpeg 9.1</b> (<span className="url">https://ffmpeg.org</span>), built by Gyan Doshi (
-          <span className="url">https://www.gyan.dev/ffmpeg/builds/</span>), licensed under <b>GPLv3</b>. It includes x264, libvpx
-          and libwebp. Source: <span className="url">https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz</span>; build configuration:
-          licenses/ffmpeg-build-README.txt.
+          WE-Grab is free software under the <b>GNU GPL v3 or later</b>, with no warranty. The license text is in the
+          LICENSE file next to the app.
+        </p>
+        <p>
+          It bundles <b>FFmpeg</b> (<span className="url">https://ffmpeg.org</span>), licensed under <b>GPL-3.0</b> and built from
+          source with libx264, libvpx and libwebp plus FFmpeg's built-in encoders. WE-Grab runs it as a separate program and does
+          not link it. The exact source and build configuration are attached to each GitHub release.
         </p>
         {error && <div className="modal-error">{error}</div>}
         <div className="modal-actions">
