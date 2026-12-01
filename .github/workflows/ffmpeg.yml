@@ -1,0 +1,110 @@
+name: ffmpeg
+
+# Builds the minimal GPL ffmpeg.exe that WE-Grab releases ship, from pinned sources (ci/ffmpeg/versions.env), and
+# smoke-tests it with every command line the app uses. Artifact `ffmpeg-minimal`: ffmpeg.exe,
+# ffmpeg-sources-<version>.tar.xz (the exact sources built + build scripts + license texts), BUILD-INFO.txt, licenses/.
+# release.yml calls this workflow; it also runs on its own (Actions tab > ffmpeg > Run workflow).
+
+on:
+  workflow_call:
+    inputs:
+      no-cache:
+        description: Rebuild from source even when a cached build of the same inputs exists
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      no-cache:
+        description: Rebuild from source even when a cached build of the same inputs exists
+        type: boolean
+        default: false
+  push:
+    branches: [master]
+    paths:
+      - ci/ffmpeg/**
+      - scripts/smoke-ffmpeg.ps1
+      - .github/workflows/ffmpeg.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ffmpeg.exe (mingw-w64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The key is the pinned versions plus the build script: any change to either rebuilds. Ubuntu's mingw-w64
+      # packages are not part of the key; run with no-cache to pick up a newer toolchain.
+      - name: Restore the cached build
+        id: cache
+        if: ${{ !inputs.no-cache }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ffmpeg-out
+          key: ffmpeg-out-ubuntu-24.04-${{ hashFiles('ci/ffmpeg/versions.env', 'ci/ffmpeg/build.sh') }}
+
+      - name: Install the toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 nasm pkg-config cmake make git curl xz-utils
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash ci/ffmpeg/build.sh
+
+      - name: Save the build to the cache
+        if: ${{ steps.cache.outputs.cache-hit != 'true' && !inputs.no-cache }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ffmpeg-out
+          key: ffmpeg-out-ubuntu-24.04-${{ hashFiles('ci/ffmpeg/versions.env', 'ci/ffmpeg/build.sh') }}
+
+      - name: Summary
+        run: |
+          {
+            echo '### ffmpeg build'
+            echo '```'
+            sha256sum ffmpeg-out/ffmpeg.exe ffmpeg-out/ffmpeg-sources-*.tar.xz
+            ls -l ffmpeg-out/ffmpeg.exe ffmpeg-out/ffmpeg-sources-*.tar.xz
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ffmpeg-minimal
+          path: ffmpeg-out
+          if-no-files-found: error
+          retention-days: 30
+
+  smoke:
+    name: Smoke test on Windows
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-minimal
+          path: ffmpeg-minimal
+
+      - name: Show the build
+        shell: pwsh
+        run: |
+          $ff = 'ffmpeg-minimal\ffmpeg.exe'
+          (Get-Item $ff).Length / 1MB | ForEach-Object { 'ffmpeg.exe: {0:N1} MB' -f $_ }
+          & $ff -hide_banner -version
+          & $ff -hide_banner -buildconf
+
+      - name: Run every WE-Grab command line
+        shell: pwsh
+        run: scripts/smoke-ffmpeg.ps1 -Ffmpeg ffmpeg-minimal\ffmpeg.exe
