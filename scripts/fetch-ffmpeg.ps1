@@ -1,6 +1,7 @@
-# Downloads and verifies the pinned gyan.dev ffmpeg "essentials" build for WE-Grab.
-# Idempotent: exits in well under a second when the stamp matches. Run with -Force to re-fetch.
-# Works on Windows PowerShell 5.1 and PowerShell 7.
+# Local development only: downloads and verifies the pinned gyan.dev ffmpeg "essentials" build, so `npm run tauri dev`
+# has an ffmpeg. Release builds ship a minimal custom ffmpeg built from source in CI instead.
+# Idempotent: when the stamp matches AND the installed exe still hashes to the value in it, nothing is downloaded.
+# Run with -Force to re-fetch. Works on Windows PowerShell 5.1 and PowerShell 7.
 param(
     [switch]$Force,
     # Test hook: overrides the expected zip SHA-256 (e.g. to prove a wrong hash fails). Leave empty normally.
@@ -23,13 +24,19 @@ $Bin = Join-Path $Root 'src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe'
 $Stamp = Join-Path $Root 'src-tauri\binaries\.ffmpeg-version'
 $Probe = Join-Path $Root 'tools\ffprobe.exe'
 $Licenses = Join-Path $Root 'src-tauri\licenses'
-$StampValue = "$Version $Sha"
+# The stamp is "<version> <zip sha256> <sha256 of the extracted ffmpeg.exe>". The third part is checked on every run:
+# a stamp alone says nothing about a binary that was replaced or truncated afterwards.
+$StampPrefix = "$Version $Sha"
+
+function Get-Sha256([string]$Path) { (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant() }
 
 if (-not $Force -and (Test-Path $Bin) -and (Test-Path $Probe) -and (Test-Path $Stamp)) {
-    if ((Get-Content -Raw $Stamp).Trim() -eq $StampValue) {
-        Write-Host "ffmpeg $Version present"
+    $parts = @((Get-Content -Raw $Stamp).Trim() -split '\s+')
+    if ($parts.Count -eq 3 -and "$($parts[0]) $($parts[1])" -eq $StampPrefix -and $parts[2] -eq (Get-Sha256 $Bin)) {
+        Write-Host "ffmpeg $Version present (sha256 verified)"
         exit 0
     }
+    Write-Host 'ffmpeg stamp or binary hash does not match: fetching again.'
 }
 
 # From here on the install is being replaced: a half-done run must never look like "present".
@@ -85,7 +92,9 @@ try {
     $missing = @($need | Where-Object { -not $enc.Contains($_) })
     if ($missing.Count -gt 0) { throw "ffmpeg is missing encoders: $($missing -join ', ')" }
 
-    Set-Content -Path $Stamp -Value $StampValue -Encoding ASCII
+    $exeSha = Get-Sha256 $Bin
+    Set-Content -Path $Stamp -Value "$StampPrefix $exeSha" -Encoding ASCII
+    Write-Host "ffmpeg.exe sha256: $exeSha"
     $mb = '{0:N1}' -f ((Get-Item $Bin).Length / 1MB)
     Write-Host $first
     Write-Host "ffmpeg.exe: $mb MB"

@@ -19,7 +19,7 @@ try {
     Step 'type check + build' { npm run build }
     Step 'unit tests'         { cargo test --manifest-path src-tauri/Cargo.toml }
     Step 'live tests'         { cargo test --manifest-path src-tauri/Cargo.toml --test live -- --ignored --test-threads=1 --nocapture }
-    Step 'clippy'             { cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings }
+    Step 'clippy'             { cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings }
 } catch {
     Write-Host "FAILED: $_" -ForegroundColor Red
     Pop-Location

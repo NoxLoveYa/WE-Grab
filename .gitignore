@@ -4,6 +4,8 @@ src-tauri/target
 src-tauri/gen
 src-tauri/binaries/ffmpeg-*.exe
 src-tauri/binaries/.ffmpeg-version
+# written by scripts/fetch-ffmpeg.ps1 for the local dev build only (it describes that build, not the release one)
+src-tauri/licenses/ffmpeg-build-README.txt
 tools/
 portable
 .openchamber
