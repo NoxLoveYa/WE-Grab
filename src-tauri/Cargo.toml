@@ -1,0 +1,49 @@
+[package]
+name = "we-grab"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "we_grab_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+base64 = "0.22"
+windows-capture = "=2.0.1"
+# MUST stay on 0.62: windows-capture 2.0.1 exposes windows-0.62 D3D11 types (Frame::as_raw_texture etc.).
+# Do not bump to the latest `windows` even though newer versions exist.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Devices_Display",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Accessibility",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+] }
+
+[profile.release]
+strip = true
+
+[profile.dev]
+opt-level = 2
