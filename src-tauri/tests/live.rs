@@ -1,4 +1,4 @@
-﻿//! Live tests: they need a real desktop session and Wallpaper Engine running.
+//! Live tests: they need a real desktop session and Wallpaper Engine running.
 //! Run: `cargo test --test live -- --ignored --test-threads=1 --nocapture`
 //!
 //! They only READ: window enumeration, config reads. They never move windows, send input or write WE's config.
@@ -294,4 +294,268 @@ fn capture_1s_each_monitor() {
 
     assert_eq!(unsafe { GetForegroundWindow() }, fg_before, "the foreground window changed during capture");
     assert_eq!(cfg_meta(), cfg_before, "WE config.json changed during capture");
+}
+
+/// Helpers for the job tests: scratch dirs, running a job, ffprobe.
+mod jobs {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use we_grab_lib::ffmpeg;
+    use we_grab_lib::job::{self, Dither, Format, JobDone, JobEnv, JobError, JobEvent, JobRequest, Kind, Scale};
+    use we_grab_lib::win::monitors;
+
+    /// A scratch dir per test; removed on drop so a failing test doesn't litter %TEMP%.
+    pub struct Scratch {
+        pub root: PathBuf,
+    }
+
+    impl Scratch {
+        pub fn new(name: &str) -> Scratch {
+            let root = std::env::temp_dir().join(format!("wegrab-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Scratch { root }
+        }
+
+        pub fn out(&self) -> PathBuf {
+            self.root.join("out")
+        }
+
+        /// Where jobs put their `job-*` temp dirs.
+        pub fn temp_root(&self) -> PathBuf {
+            self.root.join("tmp")
+        }
+
+        pub fn env(&self) -> JobEnv {
+            JobEnv { ffmpeg: ffmpeg::locate().expect("locate ffmpeg (run npm run fetch-ffmpeg)"), temp_root: self.temp_root() }
+        }
+
+        /// Files under `out` (any depth) and `job-*` dirs left under `tmp`.
+        pub fn leftovers(&self) -> Vec<PathBuf> {
+            fn walk(dir: &Path, into: &mut Vec<PathBuf>) {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        into.push(e.path());
+                        if e.path().is_dir() {
+                            walk(&e.path(), into);
+                        }
+                    }
+                }
+            }
+            let mut v = Vec::new();
+            walk(&self.temp_root(), &mut v);
+            v
+        }
+
+        pub fn out_files(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(self.out()).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub fn primary_id() -> String {
+        let mons = monitors::enumerate();
+        mons.iter().find(|m| m.primary).or(mons.first()).expect("a monitor").id.clone()
+    }
+
+    pub fn request(kind: Kind, format: Format, out_dir: &Path) -> JobRequest {
+        JobRequest {
+            monitor_id: primary_id(),
+            kind,
+            format,
+            quality: match format {
+                Format::Jpg => 92,
+                Format::Webp => 90,
+                Format::Mp4 => 18,
+                Format::Webm => 28,
+                _ => 0,
+            },
+            webp_lossless: false,
+            gif_colors: 256,
+            gif_dither: Dither::Sierra,
+            duration_s: 2.0,
+            fps: 30,
+            scale: Scale::Native,
+            loop_fade_s: None,
+            crop_icons: false,
+            out_dir: out_dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub type Events = Arc<Mutex<Vec<JobEvent>>>;
+
+    /// Runs a job to the end on this thread and returns its result and every event.
+    pub fn run(req: &JobRequest, env: &JobEnv) -> (Result<JobDone, JobError>, Vec<JobEvent>) {
+        let events: Events = Arc::default();
+        let sink = events.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let child = Arc::default();
+        let res = job::run_blocking(req, env, &cancel, &child, &move |e| sink.lock().unwrap().push(e));
+        let ev = events.lock().unwrap().clone();
+        (res, ev)
+    }
+
+    pub fn ok(req: &JobRequest, env: &JobEnv) -> (JobDone, Vec<JobEvent>) {
+        let (r, ev) = run(req, env);
+        match r {
+            Ok(d) => (d, ev),
+            Err(JobError::Cancelled) => panic!("job was cancelled"),
+            Err(JobError::Failed(e)) => panic!("job failed: {} / {:?}", e.message, e.detail),
+        }
+    }
+
+    pub fn ffprobe() -> PathBuf {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tools").join("ffprobe.exe");
+        assert!(p.is_file(), "tools\\ffprobe.exe missing (run npm run fetch-ffmpeg)");
+        p
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Probe {
+        pub codec: String,
+        pub w: u32,
+        pub h: u32,
+        pub pix_fmt: String,
+        pub frames: u64,
+        pub fps: String,
+        pub duration: f64,
+        pub bytes: u64,
+    }
+
+    pub fn probe(path: &Path) -> Probe {
+        let out = std::process::Command::new(ffprobe())
+            .args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries"])
+            .arg("stream=codec_name,width,height,pix_fmt,nb_read_frames,avg_frame_rate:format=duration,size")
+            .args(["-of", "json"])
+            .arg(path)
+            .output()
+            .expect("run ffprobe");
+        assert!(out.status.success(), "ffprobe failed on {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ffprobe json");
+        let s = &v["streams"][0];
+        let num = |x: &serde_json::Value| x.as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        Probe {
+            codec: s["codec_name"].as_str().unwrap_or("").to_string(),
+            w: s["width"].as_u64().unwrap_or(0) as u32,
+            h: s["height"].as_u64().unwrap_or(0) as u32,
+            pix_fmt: s["pix_fmt"].as_str().unwrap_or("-").to_string(),
+            frames: s["nb_read_frames"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+            fps: s["avg_frame_rate"].as_str().unwrap_or("").to_string(),
+            duration: num(&v["format"]["duration"]),
+            bytes: v["format"]["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+        }
+    }
+
+    pub fn fps_text(avg_frame_rate: &str) -> String {
+        match avg_frame_rate.split_once('/') {
+            Some((a, b)) => match (a.parse::<f64>(), b.parse::<f64>()) {
+                (Ok(a), Ok(b)) if b > 0.0 => format!("{:.2}", a / b),
+                _ => avg_frame_rate.to_string(),
+            },
+            None => avg_frame_rate.to_string(),
+        }
+    }
+
+    pub fn print_header() {
+        println!(
+            "{:<14} {:<7} {:>9} {:>7} {:>8} {:<9} {:>7} {:>11}",
+            "output", "codec", "size", "fps", "dur(s)", "pix_fmt", "frames", "bytes"
+        );
+    }
+
+    pub fn print_row(label: &str, p: &Probe) {
+        println!(
+            "{:<14} {:<7} {:>9} {:>7} {:>8.3} {:<9} {:>7} {:>11}",
+            label,
+            p.codec,
+            format!("{}x{}", p.w, p.h),
+            fps_text(&p.fps),
+            p.duration,
+            p.pix_fmt,
+            p.frames,
+            p.bytes
+        );
+    }
+}
+
+/// The size a job on the primary monitor should produce: the monitor, the icon crop, then the scale rule.
+fn expected_size(crop_icons: bool, scale: &we_grab_lib::job::Scale) -> (u32, u32) {
+    let mons = monitors::enumerate();
+    let m = mons.iter().find(|m| m.primary).unwrap_or(&mons[0]);
+    let d = desktop::discover().expect("discover");
+    let (mut w, mut h) = ((m.rect.w & !1) as u32, (m.rect.h & !1) as u32);
+    if crop_icons && d.icons_visible {
+        if let Some(lv) = d.listview {
+            let scan = icons::icon_rects(lv, 2000);
+            let pad = (6.0 * m.dpi as f64 / 96.0).round() as i32;
+            if let IconCrop::Crop { rect, .. } = icon_free_rect(m.rect.w, m.rect.h, &icons_local(m.rect, &scan.rects), pad) {
+                (w, h) = (rect.w as u32, rect.h as u32);
+            }
+        }
+    }
+    we_grab_lib::job::output_size(w, h, scale).unwrap_or((w, h))
+}
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn formats() {
+    use jobs::*;
+    use we_grab_lib::job::{Format, JobEvent, Kind, Scale};
+
+    win::ensure_dpi_aware();
+    let sc = Scratch::new("formats");
+    let env = sc.env();
+    println!("ffmpeg: {}", env.ffmpeg.display());
+    print_header();
+
+    struct Case {
+        label: &'static str,
+        req: we_grab_lib::job::JobRequest,
+        codec: &'static str,
+        pix_fmts: &'static [&'static str],
+        frames: u64,
+    }
+    let out = sc.out();
+    let still = |format: Format| request(Kind::Still, format, &out);
+    let mut cases = vec![
+        Case { label: "png", req: still(Format::Png), codec: "png", pix_fmts: &["rgb24"], frames: 1 },
+        Case { label: "jpg", req: still(Format::Jpg), codec: "mjpeg", pix_fmts: &["yuvj444p", "yuv444p"], frames: 1 },
+        Case { label: "webp lossy", req: still(Format::Webp), codec: "webp", pix_fmts: &[], frames: 1 },
+    ];
+    let mut lossless = still(Format::Webp);
+    lossless.webp_lossless = true;
+    cases.push(Case { label: "webp lossless", req: lossless, codec: "webp", pix_fmts: &[], frames: 1 });
+    let mut crop = still(Format::Png);
+    crop.crop_icons = true;
+    cases.push(Case { label: "png icon-crop", req: crop, codec: "png", pix_fmts: &["rgb24"], frames: 1 });
+
+    for c in cases {
+        let (done, events) = ok(&c.req, &env);
+        let p = probe(&done.path);
+        print_row(c.label, &p);
+        assert_eq!(p.codec, c.codec, "{}: codec", c.label);
+        assert!(c.pix_fmts.is_empty() || c.pix_fmts.contains(&p.pix_fmt.as_str()), "{}: pix_fmt {} not in {:?}", c.label, p.pix_fmt, c.pix_fmts);
+        assert_eq!(p.frames, c.frames, "{}: frames", c.label);
+        let want = expected_size(c.req.crop_icons, &Scale::Native);
+        assert_eq!((p.w, p.h), want, "{}: size", c.label);
+        assert_eq!((done.width, done.height), want, "{}: reported size", c.label);
+        assert!(done.path.extension().is_some_and(|e| e == c.req.format.ext()));
+        let name = done.path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!name.contains(".partial"), "{name}");
+        assert!(matches!(events.first(), Some(JobEvent::Progress { .. })), "starts with a progress event");
+        println!("      {} ({} warnings: {:?})", done.path.display(), done.warnings.len(), done.warnings);
+    }
+
+    // exactly the 5 outputs, no partials, no temp dirs
+    let files = sc.out_files();
+    assert_eq!(files.len(), 5, "{files:?}");
+    assert!(files.iter().all(|f| !f.to_string_lossy().contains(".partial")), "{files:?}");
+    assert!(sc.leftovers().is_empty(), "temp leftovers: {:?}", sc.leftovers());
 }

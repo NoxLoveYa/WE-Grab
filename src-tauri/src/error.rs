@@ -78,6 +78,39 @@ impl AppError {
     pub fn busy() -> Self {
         Self::new(ErrorKind::Busy, "A capture is already running.")
     }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Invalid, message)
+    }
+
+    /// `message` names the first stderr line; `detail` holds the last 20.
+    pub fn ffmpeg_failed(stderr: &[String], exit_code: Option<i32>) -> Self {
+        let first = stderr.first().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+        let message = match (first, exit_code) {
+            (Some(line), _) => format!("ffmpeg failed: {line}"),
+            (None, Some(code)) => format!("ffmpeg failed: exit code {code}"),
+            (None, None) => "ffmpeg failed: it was terminated".to_string(),
+        };
+        let tail = &stderr[stderr.len().saturating_sub(20)..];
+        let err = Self::new(ErrorKind::FfmpegFailed, message);
+        if tail.is_empty() {
+            err
+        } else {
+            err.detail(tail.join("\n"))
+        }
+    }
+
+    pub fn disk_full(drive: &str, need_bytes: u64, free_bytes: u64) -> Self {
+        const GB: f64 = 1_000_000_000.0;
+        Self::new(
+            ErrorKind::DiskFull,
+            format!(
+                "Not enough disk space on {drive}: need about {:.1} GB, {:.1} GB free.",
+                need_bytes as f64 / GB,
+                free_bytes as f64 / GB
+            ),
+        )
+    }
 }
 
 const ERROR_HANDLE_DISK_FULL: i32 = 39;
@@ -106,6 +139,26 @@ mod tests {
         }
         let e: AppError = std::io::Error::from_raw_os_error(5).into();
         assert_eq!(e.kind, ErrorKind::Io);
+    }
+
+    #[test]
+    fn ffmpeg_failed_quotes_the_first_line_and_keeps_the_last_twenty() {
+        let lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+        let e = AppError::ffmpeg_failed(&lines, Some(1));
+        assert_eq!(e.kind, ErrorKind::FfmpegFailed);
+        assert_eq!(e.message, "ffmpeg failed: line 1");
+        let detail = e.detail.unwrap();
+        assert_eq!(detail.lines().count(), 20);
+        assert!(detail.starts_with("line 11") && detail.ends_with("line 30"));
+        assert_eq!(AppError::ffmpeg_failed(&[], Some(3)).message, "ffmpeg failed: exit code 3");
+        assert!(AppError::ffmpeg_failed(&[], None).detail.is_none());
+    }
+
+    #[test]
+    fn disk_full_names_the_drive_and_sizes() {
+        let e = AppError::disk_full("C:", 2_500_000_000, 1_200_000_000);
+        assert_eq!(e.kind, ErrorKind::DiskFull);
+        assert_eq!(e.message, "Not enough disk space on C:: need about 2.5 GB, 1.2 GB free.");
     }
 
     #[test]
