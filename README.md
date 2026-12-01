@@ -70,6 +70,36 @@ The installer lands in `src-tauri/target/release/bundle/nsis/`, the portable zip
 `src-tauri/target/release/bundle/portable/`. Both ship `we-grab.exe`, `ffmpeg.exe`, `LICENSE` and a `licenses/`
 folder side by side.
 
+### Releases (GitHub Actions)
+
+Pushing a tag `v<version>` (it must match the version in `tauri.conf.json`, `package.json` and `Cargo.toml`) runs
+`.github/workflows/release.yml`; **Run workflow** does the same but only uploads artifacts. It
+
+1. builds a minimal GPL `ffmpeg.exe` from source (`.github/workflows/ffmpeg.yml`, see below) and smoke-tests it with
+   every command line the app uses (`scripts/smoke-ffmpeg.ps1`);
+2. puts it in place as the sidecar, copies the license texts of ffmpeg, x264, libvpx, libwebp and zlib into `licenses/`,
+   then runs `npm run build`, the unit tests, clippy and `scripts/build-release.ps1` (path remapping + leak check);
+3. packages the installer and the portable zip, checks both with `scripts/check-release.ps1` (the CI ffmpeg by hash,
+   all license files) and writes `SHA256SUMS.txt`;
+4. for a tag, creates a **draft** GitHub release with the installer, the zip, `ffmpeg-sources-<version>.tar.xz` and
+   `SHA256SUMS.txt`. Nothing is published until you publish the draft.
+
+**The release ffmpeg.** `ci/ffmpeg/versions.env` pins every input: FFmpeg (tarball + SHA-256), x264 and libvpx and
+libwebp (git commit, tag where there is one) and zlib (tarball + SHA-256). `ci/ffmpeg/build.sh` cross-compiles them on
+Ubuntu with mingw-w64 into one static `ffmpeg.exe` that is configured with `--disable-everything` and enables only the
+encoders, decoders, muxers, filters and protocols the app uses. To rebuild it yourself:
+
+```
+sudo apt-get install -y mingw-w64 nasm pkg-config cmake make git curl xz-utils    # Ubuntu 24.04
+bash ci/ffmpeg/build.sh                                                           # -> ./ffmpeg-out/
+powershell -File scripts/smoke-ffmpeg.ps1 -Ffmpeg ffmpeg-out\ffmpeg.exe           # on Windows
+```
+
+`ffmpeg-out/` gets `ffmpeg.exe`, `BUILD-INFO.txt` (versions, commits, hashes, toolchain, configure lines), `licenses/`
+and `ffmpeg-sources-<version>.tar.xz` with the exact sources that were compiled. To use a CI- or self-built ffmpeg
+locally, copy it to `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` and set `WEGRAB_SKIP_FFMPEG_FETCH=1` so
+`npm run tauri` leaves it alone.
+
 ## Test
 
 ```
@@ -124,10 +154,11 @@ network share or a relative path).
 - **WE-Grab** is free software under the **GNU General Public License, version 3 or (at your option) any later
   version** (SPDX: `GPL-3.0-or-later`). See [LICENSE](LICENSE). It comes with no warranty.
 - **FFmpeg.** WE-Grab bundles FFmpeg (https://ffmpeg.org), licensed under **GPL-3.0**. Release builds use a minimal
-  custom build made from source in GitHub Actions with libx264, libvpx and libwebp plus FFmpeg's built-in encoders.
-  The exact FFmpeg source and the build configuration of the bundled binary are attached to every GitHub release, which
-  is the Corresponding Source for GPLv3 section 6; `ffmpeg -version` also prints the configuration. WE-Grab runs ffmpeg
-  as a separate program over pipes and does not link it. The GPL text is in `licenses/ffmpeg-LICENSE.txt`, and the
-  About dialog has an "Open license files" button. (The ffmpeg that `npm run fetch-ffmpeg` downloads for development is
-  gyan.dev's GPLv3 "essentials" build and is not part of releases.)
+  custom build made from source in GitHub Actions (see [Releases](#releases-github-actions)), statically linked with
+  libx264 (GPL-2.0-or-later), libvpx and libwebp (BSD-3-Clause) and zlib. The exact sources of all of them, the build
+  scripts and the configure lines are attached to every GitHub release as `ffmpeg-sources-<version>.tar.xz`, which is
+  the Corresponding Source for GPLv3 section 6; `ffmpeg -version` also prints the configuration. WE-Grab runs ffmpeg
+  as a separate program over pipes and does not link it. The license texts are in `licenses/` (`ffmpeg-LICENSE.txt`
+  and one file per library), and the About dialog has an "Open license files" button. (The ffmpeg that
+  `npm run fetch-ffmpeg` downloads for development is gyan.dev's GPLv3 "essentials" build and is not part of releases.)
 - Other dependencies keep their own licenses (Tauri, React, windows-rs, windows-capture and so on).

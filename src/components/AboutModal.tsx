@@ -39,8 +39,9 @@ export function AboutModal() {
         </p>
         <p>
           It bundles <b>FFmpeg</b> (<span className="url">https://ffmpeg.org</span>), licensed under <b>GPL-3.0</b> and built from
-          source with libx264, libvpx and libwebp plus FFmpeg's built-in encoders. WE-Grab runs it as a separate program and does
-          not link it. The exact source and build configuration are attached to each GitHub release.
+          source with libx264, libvpx, libwebp and zlib plus FFmpeg's built-in encoders. WE-Grab runs it as a separate program and
+          does not link it. The exact sources and build configuration are attached to each GitHub release
+          (ffmpeg-sources-&lt;version&gt;.tar.xz).
         </p>
         {error && <div className="modal-error">{error}</div>}
         <div className="modal-actions">

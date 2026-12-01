@@ -4,9 +4,16 @@ WE-Grab itself is free software, licensed under the GNU General Public License, 
 later version. The license text is in the LICENSE file next to the app.
 
 This app bundles FFmpeg (https://ffmpeg.org), licensed under the GNU General Public License, version 3 (GPL-3.0).
-It is built from source with libx264, libvpx and libwebp, plus FFmpeg's built-in encoders. The exact source code
-and build configuration of the bundled build are attached to each GitHub release of WE-Grab. `ffmpeg -version`
-prints the configuration it was built with.
+The bundled ffmpeg.exe is a minimal build made from source in GitHub Actions, statically linked with:
+
+  x264     GPL-2.0-or-later       licenses/x264-COPYING.txt
+  libvpx   BSD-3-Clause + patents licenses/libvpx-LICENSE.txt, licenses/libvpx-PATENTS.txt
+  libwebp  BSD-3-Clause + patents licenses/libwebp-COPYING.txt, licenses/libwebp-PATENTS.txt
+  zlib     zlib license           licenses/zlib-LICENSE.txt
+
+The exact source code of all of them, the build scripts and the configuration are in ffmpeg-sources-<version>.tar.xz,
+attached to each GitHub release of WE-Grab. `ffmpeg -version` and `ffmpeg -buildconf` print the configuration the
+bundled build was made with.
 
 WE-Grab runs ffmpeg as a separate program over pipes and does not link it.
 The GPL-3.0 text is in licenses/ffmpeg-LICENSE.txt.
