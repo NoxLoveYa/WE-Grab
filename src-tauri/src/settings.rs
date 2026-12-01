@@ -1,12 +1,15 @@
-//! The app's persisted settings: `%APPDATA%\io.github.noxloveya.wegrab\settings.json`, written by Rust.
+//! The app's persisted settings, written by Rust: `%APPDATA%\io.github.noxloveya.wegrab\settings.json`, or
+//! `<exe dir>\data\settings.json` in portable mode (see `portable.rs`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::error::{AppError, ErrorKind};
-use crate::job::{Dither, Format, Kind, Scale};
+use crate::job::{validate_out_dir, Dither, Format, Kind, Scale};
 
 const FILE_NAME: &str = "settings.json";
 
@@ -97,7 +100,8 @@ impl Settings {
             Scale::Width { value } => Scale::Width { value: value.clamp(320, 7680) },
             s => s,
         };
-        self.out_dir = self.out_dir.filter(|p| !p.trim().is_empty());
+        // An unusable folder (empty, relative, network) falls back to the default one.
+        self.out_dir = self.out_dir.filter(|p| validate_out_dir(p).is_ok());
         self.monitor_id = self.monitor_id.filter(|p| !p.is_empty());
         self
     }
@@ -110,6 +114,9 @@ pub fn default_out_dir(app: &AppHandle) -> Option<String> {
 }
 
 fn file_path(app: &AppHandle) -> Result<PathBuf, AppError> {
+    if let Some(data) = crate::portable::data_dir() {
+        return Ok(data.join(FILE_NAME));
+    }
     let dir = app
         .path()
         .app_config_dir()
@@ -126,13 +133,22 @@ pub fn load_from(path: &Path) -> Settings {
         .normalized()
 }
 
-/// Writes `settings.json.tmp` next to `path`, then renames it over `path`, so a crash never leaves half a file.
+/// Writes a uniquely named temp file next to `path`, then renames it over `path`, so a crash never leaves half a
+/// file and two saves in flight (the debounced UI save and the one `start` flushes) never share a temp file.
+/// An output folder that isn't a local absolute path is rejected rather than quietly dropped.
 pub fn save_to(path: &Path, s: &Settings) -> Result<(), AppError> {
+    if let Some(out) = &s.out_dir {
+        validate_out_dir(out)?;
+    }
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let json = serde_json::to_string_pretty(&s.clone().normalized())
         .map_err(|e| AppError::new(ErrorKind::Io, "Couldn't encode the settings.").detail(e.to_string()))?;
-    let tmp = dir.join(format!("{FILE_NAME}.tmp"));
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    // Saves run one at a time as well: Windows can refuse a rename over a file another rename is replacing.
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = dir.join(format!("{FILE_NAME}.{}-{}.tmp", std::process::id(), SAVES.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -226,10 +242,52 @@ mod tests {
         let s = Settings { mp4_crf: 22, monitor_id: Some("abc".into()), out_dir: Some(r"D:\clips".into()), ..Settings::default() };
         save_to(&path, &s).unwrap();
         assert_eq!(load_from(&path), s);
-        assert!(!path.with_file_name("settings.json.tmp").exists());
+        let leftovers = |dir: &Path| {
+            std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name() != "settings.json").count()
+        };
+        assert_eq!(leftovers(path.parent().unwrap()), 0, "no temp file stays behind");
         // overwriting replaces the file
         save_to(&path, &Settings { mp4_crf: 14, ..s.clone() }).unwrap();
         assert_eq!(load_from(&path).mp4_crf, 14);
+        assert_eq!(leftovers(path.parent().unwrap()), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_never_collide_on_the_temp_file() {
+        let dir = temp("concurrent");
+        let path = dir.join("settings.json");
+        let threads: Vec<_> = (0..8u8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        save_to(&path, &Settings { mp4_crf: 12 + i, ..Settings::default() }).expect("save");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!((12..20).contains(&load_from(&path).mp4_crf), "the file is one writer's complete output");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only settings.json remains");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_output_folder_must_be_local_and_absolute() {
+        let dir = temp("outdir");
+        let path = dir.join("settings.json");
+        for bad in ["clips", r"\\server\share", r"\\?\C:\x", "//server/x", r"C:clips"] {
+            let e = save_to(&path, &Settings { out_dir: Some(bad.into()), ..Settings::default() }).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad}");
+        }
+        assert!(!dir.exists(), "a rejected save writes nothing");
+        // loading a hand-edited file with a bad folder falls back to the default (None)
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"outDir":"\\\\server\\share"}"#).unwrap();
+        assert_eq!(load_from(&path).out_dir, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

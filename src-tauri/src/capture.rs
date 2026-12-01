@@ -432,11 +432,6 @@ impl Session {
         Ok(Session { control: Some(control), shared, warnings })
     }
 
-    /// The capture thread ended by itself (error or closed item).
-    pub fn is_finished(&self) -> bool {
-        self.control.as_ref().is_none_or(|c| c.is_finished())
-    }
-
     /// Stops and joins the capture thread. A recorded handler error wins over a join error.
     pub fn stop(mut self) -> Result<(), AppError> {
         self.stop_inner()

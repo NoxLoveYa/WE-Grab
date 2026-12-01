@@ -6,6 +6,7 @@ pub mod ffmpeg;
 pub mod job;
 pub mod naming;
 pub mod pacer;
+pub mod portable;
 pub mod preview;
 pub mod settings;
 pub mod we;
@@ -43,6 +44,12 @@ pub fn run() {
     // The manifest sets this for the real app; calling it keeps every entry point (tests, tools) consistent.
     win::ensure_dpi_aware();
     clean_stale_temp();
+
+    // Portable mode keeps WebView2's profile beside the exe. The variable overrides whatever folder Tauri passes, and
+    // must be set before the first webview exists (still single-threaded here).
+    if let Some(data) = portable::data_dir() {
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", data.join("webview"));
+    }
 
     let builder = tauri::Builder::default();
     // A second launch should surface the running window. Debug builds skip this so `tauri dev`

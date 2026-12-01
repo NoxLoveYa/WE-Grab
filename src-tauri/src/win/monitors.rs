@@ -9,7 +9,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::core::BOOL;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
@@ -17,6 +17,8 @@ use super::from_wide;
 use crate::crop::Rect;
 
 const MONITORINFOF_PRIMARY: u32 = 1;
+/// Tries for the display-config buffers (see `display_names`).
+const QUERY_ATTEMPTS: usize = 5;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,16 +64,29 @@ unsafe extern "system" fn collect(hmon: HMONITOR, _: HDC, _: *mut RECT, lparam: 
 fn display_names() -> HashMap<String, (Option<String>, String)> {
     let mut out = HashMap::new();
     unsafe {
-        let (mut np, mut nm) = (0u32, 0u32);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
-            return out;
+        // The display topology can change between asking for the buffer sizes and filling the buffers (a monitor
+        // plugged in right then): the query then says INSUFFICIENT_BUFFER and the sizes must be asked for again.
+        let mut result = None;
+        for _ in 0..QUERY_ATTEMPTS {
+            let (mut np, mut nm) = (0u32, 0u32);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+                return out;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+            let status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if status.is_err() {
+                return out;
+            }
+            paths.truncate(np as usize);
+            result = Some(paths);
+            break;
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() {
-            return out;
-        }
-        for p in paths.iter().take(np as usize) {
+        let Some(paths) = result else { return out };
+        for p in &paths {
             let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
             src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
             src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;

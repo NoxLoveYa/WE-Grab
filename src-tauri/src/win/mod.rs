@@ -8,7 +8,6 @@ use std::ffi::{c_void, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -16,6 +15,7 @@ use std::sync::OnceLock;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -26,6 +26,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect};
 
 use crate::crop::Rect;
@@ -123,12 +125,32 @@ pub fn assign_to_job(child: &std::process::Child) -> io::Result<()> {
     unsafe { AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())) }.map_err(|_| io::Error::last_os_error())
 }
 
-/// Opens Explorer with `path` selected. Explorer ignores normal argument quoting, hence `raw_arg`.
+/// Opens an Explorer window with `path` selected, through the shell API: the path is handed over as a parsed
+/// item, never as a command line, so no character in it can be taken for an option.
 pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
-    Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn().map(|_| ())
+    // COM must be up on this thread. S_FALSE / RPC_E_CHANGED_MODE just mean it already is; only a real
+    // success is paired with an uninitialize.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let result = (|| {
+        let wide = wide(&path.to_string_lossy());
+        let mut item: *mut ITEMIDLIST = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>, &mut item, 0, None) }
+            .map_err(io::Error::other)?;
+        let shown = unsafe { SHOpenFolderAndSelectItems(item, None, 0) }.map_err(io::Error::other);
+        unsafe { CoTaskMemFree(Some(item as *const c_void)) };
+        shown
+    })();
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    result
 }
 
+/// Opens `path` (a folder) in Explorer. The caller has checked the path (absolute, local).
 pub fn open_dir(path: &Path) -> io::Result<()> {
+    if !path.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a folder", path.display())));
+    }
     Command::new("explorer").arg(path).spawn().map(|_| ())
 }
 

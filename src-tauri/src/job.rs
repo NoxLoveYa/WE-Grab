@@ -203,15 +203,28 @@ const CAPTURE_SHARE: f32 = 70.0;
 /// Of the encoding share, the GIF palette pass takes this part.
 const GIF_PALETTE_SHARE: f32 = 0.4;
 
+/// An output folder must be a local absolute path like `C:\Videos`. Relative paths would resolve against whatever the
+/// working directory is, and UNC / device paths (`\\server\share`, `\\?\…`) reach places this app has no business in.
+pub fn validate_out_dir(dir: &str) -> Result<PathBuf, AppError> {
+    if dir.trim().is_empty() {
+        return Err(AppError::invalid("Invalid request: no output folder."));
+    }
+    let path = PathBuf::from(dir);
+    if dir.starts_with(r"\\") || dir.starts_with("//") || !path.is_absolute() {
+        return Err(AppError::invalid(
+            r"The output folder must be a local absolute path such as C:\Videos (network and relative paths aren't supported).",
+        ));
+    }
+    Ok(path)
+}
+
 /// Rejects anything outside the ranges the UI offers.
 pub fn validate(req: &JobRequest) -> Result<(), AppError> {
     let bad = |what: &str| Err(AppError::invalid(format!("Invalid request: {what}.")));
     if req.format.kind() != req.kind {
         return bad("the format doesn't match the kind");
     }
-    if req.out_dir.trim().is_empty() {
-        return bad("no output folder");
-    }
+    validate_out_dir(&req.out_dir)?;
     let q = req.quality;
     match req.format {
         Format::Jpg | Format::Webp if !(50..=100).contains(&q) => return bad("quality must be 50-100"),
@@ -460,6 +473,11 @@ pub struct JobHandle {
 }
 
 impl JobHandle {
+    /// A handle for a job thread that has no ffmpeg of its own to kill (the real jobs register theirs in `spawn`).
+    pub fn from_thread(thread: JoinHandle<()>) -> Self {
+        Self { cancel: Arc::new(AtomicBool::new(false)), thread, child: Arc::new(Mutex::new(None)) }
+    }
+
     /// Sets the flag and kills the running ffmpeg, so the job thread unblocks at once.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -553,8 +571,13 @@ fn prepare(req: &JobRequest, env: &JobEnv) -> Result<Prepared, AppError> {
             let scan = icons::icon_rects(listview, 2000);
             warnings.extend(scan.warning);
             let pad = (6.0 * mon.dpi as f64 / 96.0).round() as i32;
-            if let IconCrop::Crop { rect, .. } = icon_free_rect(mon.rect.w, mon.rect.h, &icons_local(mon.rect, &scan.rects), pad) {
-                crop_local = rect;
+            match icon_free_rect(mon.rect.w, mon.rect.h, &icons_local(mon.rect, &scan.rects), pad) {
+                IconCrop::Crop { rect, .. } => crop_local = rect,
+                IconCrop::Covered => warnings.push(
+                    "Desktop icons cover the whole monitor, so there is no icon-free area: the full monitor was captured, icons included."
+                        .to_string(),
+                ),
+                IconCrop::Clean => {}
             }
         }
     }
@@ -564,12 +587,13 @@ fn prepare(req: &JobRequest, env: &JobEnv) -> Result<Prepared, AppError> {
     let (n, k) = frame_counts(req);
     let out_size = output_size(size.0, size.1, &req.scale).unwrap_or(size);
 
-    let out_dir = PathBuf::from(&req.out_dir);
+    let out_dir = validate_out_dir(&req.out_dir)?;
     std::fs::create_dir_all(&out_dir).map_err(|e| {
         let err = AppError::from(e);
         AppError::new(err.kind, format!("Couldn't create the output folder {}: {}", out_dir.display(), err.message))
     })?;
     let stem = naming::file_stem(&title, mon.index, &win::local_timestamp());
+    // `unique` also skips names whose `.partial` twin exists, so cleanup never deletes someone else's file.
     let final_path = naming::unique(&out_dir, &stem, req.format.ext());
     let partial = naming::partial_of(&final_path);
 
@@ -974,12 +998,12 @@ mod tests {
         let tight = |_: &Path| Ok(1_600_000_000u64);
         let e = preflight_disk(t, Path::new(r"C:\out"), need, tight).unwrap_err();
         assert_eq!(e.kind, ErrorKind::DiskFull);
-        assert_eq!(e.message, "Not enough disk space on C:: need about 1.7 GB, 1.6 GB free.");
+        assert_eq!(e.message, "Not enough disk space on drive C: (need about 1.7 GB, 1.6 GB free).");
         assert!(preflight_disk(t, Path::new(r"c:\out"), need, |_| Ok(1_800_000_000)).is_ok());
         // different drives: each against its own need
         let free = |p: &Path| Ok(if p.starts_with("D:") { 600_000_000u64 } else { 2_000_000_000 });
         let e = preflight_disk(t, Path::new(r"D:\out"), need, free).unwrap_err();
-        assert!(e.message.contains("on D:"), "{}", e.message);
+        assert!(e.message.contains("drive D:"), "{}", e.message);
         assert!(preflight_disk(t, Path::new(r"D:\out"), need, |p| Ok(if p.starts_with("D:") { 900_000_000 } else { 2_000_000_000 })).is_ok());
         // a still needs no temp
         let still = DiskNeed { temp: 0, out: 14_000_000 };
@@ -1016,6 +1040,13 @@ mod tests {
         assert!(validate(&JobRequest { scale: Scale::Height { value: 900 }, ..clip(Format::Mp4, 18) }).is_err());
         assert!(validate(&JobRequest { scale: Scale::Width { value: 300 }, ..clip(Format::Mp4, 18) }).is_err());
         assert!(validate(&JobRequest { out_dir: "  ".into(), ..clip(Format::Mp4, 18) }).is_err());
+        for bad in [r"clips", r".\clips", r"\clips", r"C:clips", r"\\server\share\clips", "//server/share/clips", r"\\?\C:\clips"] {
+            let e = validate(&JobRequest { out_dir: bad.into(), ..clip(Format::Mp4, 18) }).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad} must be rejected");
+        }
+        for ok in [r"C:\clips", r"d:\a b\c", "C:/clips"] {
+            assert!(validate(&JobRequest { out_dir: ok.into(), ..clip(Format::Mp4, 18) }).is_ok(), "{ok} must be accepted");
+        }
         assert_eq!(validate(&clip(Format::Mp4, 99)).unwrap_err().kind, ErrorKind::Invalid);
     }
 

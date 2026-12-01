@@ -63,14 +63,14 @@ fn layout() {
     assert!(!d.wpe.is_empty(), "no Wallpaper Engine window found");
     assert_eq!(d.target.kind, desktop::TargetKind::Progman);
 
-    // The dev PC with both monitors attached: WEGRAB_EXPECT_MONITORS=2
+    // Optional: a setup with two 2560x1440 monitors side by side (second one on the left): WEGRAB_EXPECT_MONITORS=2
     if std::env::var("WEGRAB_EXPECT_MONITORS").as_deref() == Ok("2") {
         assert_eq!(mons.len(), 2, "expected two monitors");
         assert_eq!(mons[0].rect, Rect::new(-2560, 0, 2560, 1440));
         assert_eq!(mons[1].rect, Rect::new(0, 0, 2560, 1440));
         assert_eq!((d.progman_rect.w, d.progman_rect.h), (5120, 1440));
     } else if mons.len() != 2 {
-        println!("NOTE: {} monitor(s) attached; set WEGRAB_EXPECT_MONITORS=2 to assert the two-monitor dev layout", mons.len());
+        println!("NOTE: {} monitor(s) attached; set WEGRAB_EXPECT_MONITORS=2 to assert a two-monitor layout", mons.len());
     }
 }
 
@@ -113,6 +113,7 @@ fn icons() {
         println!("M{} icon_free_rect(pad={pad}) = {crop:?} in {:?}", m.index, t.elapsed());
         match crop {
             IconCrop::Clean => assert!(local.is_empty() || !d.icons_visible, "Clean but icons exist"),
+            IconCrop::Covered => assert!(!local.is_empty(), "Covered but no icons on this monitor"),
             IconCrop::Crop { rect, fraction } => {
                 let ideal_h = rect.w as f64 * m.rect.h as f64 / m.rect.w as f64;
                 assert!((rect.h as f64 - ideal_h).abs() <= 1.0, "aspect off: {rect:?}");

@@ -8,7 +8,12 @@ export interface Rect {
   h: number;
 }
 /** `rect` is monitor-local, `icons` counts the desktop icons on that monitor. */
-export type IconCrop = { state: "clean" } | { state: "unknown" } | { state: "crop"; rect: Rect; fraction: number; icons: number };
+export type IconCrop =
+  | { state: "clean" }
+  | { state: "unknown" }
+  | { state: "crop"; rect: Rect; fraction: number; icons: number }
+  /** Icons leave no free area: a capture falls back to the whole monitor. */
+  | { state: "covered"; icons: number };
 export interface WallpaperInfo {
   title: string;
   kind: string | null;
@@ -121,8 +126,10 @@ export const api = {
   cancelJob: () => invoke<void>("cancel_job"),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
-  reveal: (path: string) => invoke<void>("reveal", { path }),
-  openDir: (path: string) => invoke<void>("open_dir", { path }),
+  /** Shows the last saved file in Explorer. Rust remembers it: the UI never passes a path. */
+  reveal: () => invoke<void>("reveal"),
+  /** Opens the saved output folder. */
+  openDir: () => invoke<void>("open_dir"),
   openLicenses: () => invoke<void>("open_licenses"),
   onPreview: (cb: (f: PreviewFrame) => void) => listen<PreviewFrame>("preview-frame", (e) => cb(e.payload)),
   onDesktopChanged: (cb: () => void) => listen("desktop-changed", () => cb()),

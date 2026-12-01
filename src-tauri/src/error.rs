@@ -69,10 +69,12 @@ impl AppError {
     }
 
     pub fn ffmpeg_missing() -> Self {
-        Self::new(
-            ErrorKind::FfmpegMissing,
-            "The bundled ffmpeg is missing. Reinstall WE-Grab (dev: npm run fetch-ffmpeg).",
-        )
+        let message = if cfg!(debug_assertions) {
+            "ffmpeg.exe is missing next to we-grab.exe. Reinstall or re-extract WE-Grab. (dev: npm run fetch-ffmpeg)"
+        } else {
+            "ffmpeg.exe is missing next to we-grab.exe. Reinstall or re-extract WE-Grab."
+        };
+        Self::new(ErrorKind::FfmpegMissing, message)
     }
 
     pub fn busy() -> Self {
@@ -100,12 +102,14 @@ impl AppError {
         }
     }
 
+    /// `drive` is `C:` (or empty when the path has no drive letter).
     pub fn disk_full(drive: &str, need_bytes: u64, free_bytes: u64) -> Self {
         const GB: f64 = 1_000_000_000.0;
+        let place = if drive.is_empty() { "the output drive".to_string() } else { format!("drive {drive}") };
         Self::new(
             ErrorKind::DiskFull,
             format!(
-                "Not enough disk space on {drive}: need about {:.1} GB, {:.1} GB free.",
+                "Not enough disk space on {place} (need about {:.1} GB, {:.1} GB free).",
                 need_bytes as f64 / GB,
                 free_bytes as f64 / GB
             ),
@@ -158,7 +162,8 @@ mod tests {
     fn disk_full_names_the_drive_and_sizes() {
         let e = AppError::disk_full("C:", 2_500_000_000, 1_200_000_000);
         assert_eq!(e.kind, ErrorKind::DiskFull);
-        assert_eq!(e.message, "Not enough disk space on C:: need about 2.5 GB, 1.2 GB free.");
+        assert_eq!(e.message, "Not enough disk space on drive C: (need about 2.5 GB, 1.2 GB free).");
+        assert!(AppError::disk_full("", 1, 0).message.starts_with("Not enough disk space on the output drive"));
     }
 
     #[test]

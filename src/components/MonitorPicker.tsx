@@ -20,13 +20,18 @@ function useNow(on: boolean) {
 }
 
 function Tile({ mon, now }: { mon: MonitorView; now: number }) {
-  const { settings, desktop, thumbs, lastChange, previewOn, running } = useStore();
+  // One selector per field: the whole store would re-render every tile on any change (each preview frame, each job tick).
+  const settings = useStore((s) => s.settings);
+  const desktop = useStore((s) => s.desktop);
+  const thumb = useStore((s) => s.thumbs[mon.id]);
+  const changedAt = useStore((s) => s.lastChange[mon.id]);
+  const previewOn = useStore((s) => s.previewOn);
+  const running = useStore((s) => s.running);
+  const select = useStore((s) => s.selectMonitor);
   const virtual = desktop!.virtualRect;
   const selected = currentMonitor({ settings, desktop })?.id === mon.id;
-  const select = useStore((s) => s.selectMonitor);
-  const thumb = thumbs[mon.id];
   const crop = mon.iconCrop;
-  const paused = previewOn && thumb !== undefined && lastChange[mon.id] !== undefined && now - lastChange[mon.id] > PAUSED_AFTER_MS;
+  const paused = previewOn && thumb !== undefined && changedAt !== undefined && now - changedAt > PAUSED_AFTER_MS;
   const pct = (v: number, of: number) => `${(v / of) * 100}%`;
   const style: CSSProperties = {
     left: `calc(${pct(mon.rect.x - virtual.x, virtual.w)} + ${GAP / 2}px)`,
@@ -62,7 +67,7 @@ function Tile({ mon, now }: { mon: MonitorView; now: number }) {
         {mon.primary && " ★"}
       </span>
       <span className="badges">
-        {crop.state === "crop" && <span className="badge">Icons</span>}
+        {(crop.state === "crop" || crop.state === "covered") && <span className="badge">Icons</span>}
         {!mon.weActive && <span className="badge">No WE</span>}
         {paused && <span className="badge">Paused?</span>}
       </span>
@@ -83,6 +88,9 @@ function Info({ mon }: { mon: MonitorView }) {
     parts.push(`${c.icons} ${c.icons === 1 ? "icon" : "icons"} → crop ${c.rect.w}×${c.rect.h} (${pct}%)`);
     warn = c.fraction < 0.5;
     if (warn) parts.push(`Icons cover much of this monitor; crop keeps ${pct}% width`);
+  } else if (c.state === "covered") {
+    warn = true;
+    parts.push(`${c.icons} ${c.icons === 1 ? "icon" : "icons"} cover this monitor; the capture keeps the full monitor, icons included`);
   } else if (c.state === "clean") {
     parts.push("no desktop icons");
   } else {

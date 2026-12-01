@@ -52,11 +52,15 @@ fn locate_from(env: Option<OsString>, exe_dir: Option<PathBuf>, dev_dir: Option<
         .ok_or_else(AppError::ffmpeg_missing)
 }
 
-/// `WEGRAB_FFMPEG`, else `ffmpeg.exe` next to the app, else (debug builds) the dev sidecar in `src-tauri/binaries`.
+/// `ffmpeg.exe` next to the app, else (debug builds) `WEGRAB_FFMPEG` or the dev sidecar in `src-tauri/binaries`.
+///
+/// The override exists for tests and for simulating a missing ffmpeg, so release builds ignore it: an environment
+/// variable must not be able to swap the program a shipped app runs.
 pub fn locate() -> Result<PathBuf, AppError> {
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
     let dev_dir = cfg!(debug_assertions).then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"));
-    locate_from(std::env::var_os("WEGRAB_FFMPEG"), exe_dir, dev_dir)
+    let env_override = if cfg!(debug_assertions) { std::env::var_os("WEGRAB_FFMPEG") } else { None };
+    locate_from(env_override, exe_dir, dev_dir)
 }
 
 fn spawn_error(e: io::Error) -> AppError {
@@ -67,7 +71,7 @@ fn spawn_error(e: io::Error) -> AppError {
     }
 }
 
-/// The first line of `ffmpeg -version`, e.g. `ffmpeg version 9.1-essentials_build-www.gyan.dev …`.
+/// The first line of `ffmpeg -version`, e.g. `ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers`.
 pub fn version(path: &Path) -> Result<String, AppError> {
     let out = Command::new(path)
         .args(["-hide_banner", "-version"])

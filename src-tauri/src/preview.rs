@@ -197,6 +197,14 @@ pub fn start(target: &CaptureTarget, mut flags: PreviewFlags) -> Result<PreviewH
     Ok(PreviewHandle { control, stopping })
 }
 
+impl PreviewHandle {
+    /// The capture thread ended by itself (the desktop window closed or changed size). The handle is dead weight
+    /// then: `preview_start` replaces it instead of treating it as a running preview.
+    pub fn is_finished(&self) -> bool {
+        self.control.is_finished()
+    }
+}
+
 /// Stops and joins the capture thread.
 pub fn stop(h: PreviewHandle) {
     h.stopping.store(true, Ordering::Relaxed);

@@ -108,6 +108,13 @@ export const useStore = create<State>((set, get) => {
   // Calls run one after another: a start racing a stop could otherwise leave the preview on in a hidden window.
   let previewQueue: Promise<void> = Promise.resolve();
   const syncPreview = () => (previewQueue = previewQueue.then(applyPreview));
+  /** The preview session ended by itself (Explorer restarted, the resolution changed): drop it and start a fresh one. */
+  const restartPreview = () =>
+    (previewQueue = previewQueue.then(async () => {
+      await api.previewStop().catch(() => {});
+      set({ previewOn: false });
+      await applyPreview();
+    }));
 
   const onJob = (e: JobEvent) => {
     switch (e.type) {
@@ -116,8 +123,8 @@ export const useStore = create<State>((set, get) => {
         return;
       case "done": {
         set({ running: false, job: null, warnings: e.warnings });
-        say(`Saved ${fileName(e.path)} · ${fmtBytes(e.bytes)}`, { label: "Show in folder", run: () => api.reveal(e.path).catch(fail) });
-        if (get().settings?.openWhenDone) api.reveal(e.path).catch(fail);
+        say(`Saved ${fileName(e.path)} · ${fmtBytes(e.bytes)}`, { label: "Show in folder", run: () => api.reveal().catch(fail) });
+        if (get().settings?.openWhenDone) api.reveal().catch(fail);
         break;
       }
       case "failed":
@@ -156,7 +163,10 @@ export const useStore = create<State>((set, get) => {
             lastChange: f.changed ? { ...s.lastChange, [f.monitorId]: performance.now() } : s.lastChange,
           })),
         );
-        await api.onDesktopChanged(() => void get().refreshDesktop());
+        await api.onDesktopChanged(() => {
+          void get().refreshDesktop();
+          void restartPreview();
+        });
         await api.onJob(onJob);
 
         set({ settings: await api.getSettings() });
@@ -172,6 +182,8 @@ export const useStore = create<State>((set, get) => {
           if (Date.now() - lastFocusRefresh < FOCUS_REFRESH_MS) return;
           lastFocusRefresh = Date.now();
           void get().refreshDesktop();
+          // A preview that couldn't restart (Explorer was still coming back) gets another try.
+          void syncPreview();
         });
         await checkMinimized();
       } catch (e) {
@@ -188,11 +200,7 @@ export const useStore = create<State>((set, get) => {
         const mon = currentMonitor(get());
         if (mon && get().settings && mon.id !== get().settings?.monitorId) get().update({ monitorId: mon.id });
         // The layout changed under a running preview: restart it so its crops match the new monitors.
-        if (get().previewOn && before !== layoutOf(desktop)) {
-          await api.previewStop().catch(() => {});
-          set({ previewOn: false });
-          await syncPreview();
-        }
+        if (get().previewOn && before !== layoutOf(desktop)) await restartPreview();
       } catch (e) {
         fail(e);
       }
@@ -215,17 +223,21 @@ export const useStore = create<State>((set, get) => {
     browseFolder: async () => {
       try {
         const dir = await open({ directory: true, defaultPath: get().settings?.outDir ?? undefined });
-        if (typeof dir === "string") get().update({ outDir: dir });
+        if (typeof dir !== "string") return;
+        // Same rule as Rust: a local absolute path (a drive letter), not a network share.
+        if (!/^[A-Za-z]:[\\/]/.test(dir)) {
+          fail({ kind: "invalid", message: "Pick a folder on a local drive, such as C:\\Videos. Network shares aren't supported." });
+          return;
+        }
+        get().update({ outDir: dir });
       } catch (e) {
         fail(e);
       }
     },
 
     openFolder: async () => {
-      const dir = get().settings?.outDir;
-      if (!dir) return;
       try {
-        await api.openDir(dir);
+        await api.openDir();
       } catch (e) {
         fail(e);
       }
@@ -256,11 +268,11 @@ export const useStore = create<State>((set, get) => {
       // Flush any pending settings edit first: the job and the file on disk should agree.
       clearTimeout(saveTimer);
       api.saveSettings(settings).catch(fail);
-      set({ running: true, error: null, warnings: [], job: null });
+      // Rust stops the preview as the job starts. Mark it off first: the job's first events can arrive before
+      // `startJob` resolves, and a late write of `false` would clobber a preview restarted after a very short job.
+      set({ running: true, previewOn: false, error: null, warnings: [], job: null });
       try {
         await api.startJob(req);
-        // Rust stops the preview when the job starts.
-        set({ previewOn: false });
       } catch (e) {
         set({ running: false });
         fail(e);

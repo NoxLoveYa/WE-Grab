@@ -89,6 +89,8 @@ pub enum IconCrop {
     Clean,
     /// `rect` is monitor-local; `fraction` = `rect.w / mon.w`.
     Crop { rect: Rect, fraction: f32 },
+    /// Icons leave no free area at all (not even 2×2 px): there is nothing to crop to.
+    Covered,
 }
 
 /// The closest even height for a width, keeping the monitor's aspect (error ≤ 1 px) and never above `mon_h`.
@@ -145,8 +147,8 @@ impl Grid {
 
 /// The largest rect with the monitor's aspect ratio that avoids every icon.
 ///
-/// `pad` grows each icon rect first. If nothing at all is free, a 2 px sliver at the origin comes back, so
-/// `fraction` is tiny and the UI warns.
+/// `pad` grows each icon rect first. If nothing at all is free the result is `Covered`: callers fall back to the
+/// whole monitor with a warning instead of cutting a useless sliver.
 pub fn icon_free_rect(mon_w: i32, mon_h: i32, icons_local: &[Rect], pad: i32) -> IconCrop {
     let mon = Rect::new(0, 0, mon_w, mon_h);
     let obstacles: Vec<Rect> = icons_local
@@ -162,11 +164,7 @@ pub fn icon_free_rect(mon_w: i32, mon_h: i32, icons_local: &[Rect], pad: i32) ->
     // Feasibility is monotonic in w: search the largest even w = 2k.
     let (mut lo, mut hi) = (1, floor_even(mon_w) / 2);
     if hi < 1 || grid.feasible(2, true).is_empty() {
-        let w = 2;
-        return IconCrop::Crop {
-            rect: Rect::new(0, 0, w, height_for(w, mon_w, mon_h)),
-            fraction: w as f32 / mon_w.max(1) as f32,
-        };
+        return IconCrop::Covered;
     }
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
@@ -291,11 +289,11 @@ mod tests {
     }
 
     #[test]
-    fn fully_covered_monitor_gives_a_sliver() {
+    fn fully_covered_monitor_is_reported_as_covered() {
         let icons = [Rect::new(0, 0, 2560, 1440)];
-        let IconCrop::Crop { rect, fraction } = icon_free_rect(2560, 1440, &icons, 0) else { panic!("expected crop") };
-        assert!(fraction < 0.1, "{fraction}");
-        assert!(rect.w > 0 && rect.h > 0);
+        assert_eq!(icon_free_rect(2560, 1440, &icons, 0), IconCrop::Covered);
+        // padding alone can cover it too
+        assert_eq!(icon_free_rect(100, 100, &[Rect::new(40, 40, 20, 20)], 60), IconCrop::Covered);
     }
 
     #[test]
