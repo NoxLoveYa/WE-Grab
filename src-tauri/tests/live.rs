@@ -553,9 +553,296 @@ fn formats() {
         println!("      {} ({} warnings: {:?})", done.path.display(), done.warnings.len(), done.warnings);
     }
 
-    // exactly the 5 outputs, no partials, no temp dirs
+    // clips: 2 s at 30 fps (gif: 20 fps), the loop and 720p cases
+    let clip = |format: Format| request(Kind::Clip, format, &out);
+    let p720 = Scale::Height { value: 720 };
+    let mut gif = clip(Format::Gif);
+    gif.fps = 20;
+    gif.scale = p720;
+    let mut looped = clip(Format::Mp4);
+    looped.loop_fade_s = Some(0.5);
+    looped.scale = p720;
+    let clips = vec![
+        Case { label: "mp4", req: clip(Format::Mp4), codec: "h264", pix_fmts: &["yuv420p"], frames: 60 },
+        Case { label: "webm", req: clip(Format::Webm), codec: "vp9", pix_fmts: &["yuv420p"], frames: 60 },
+        Case { label: "mkv ffv1", req: clip(Format::Mkv), codec: "ffv1", pix_fmts: &["bgr0", "gbrp"], frames: 60 },
+        Case { label: "gif 720p", req: gif, codec: "gif", pix_fmts: &[], frames: 40 },
+        Case { label: "mp4 loop 720p", req: looped, codec: "h264", pix_fmts: &["yuv420p"], frames: 60 },
+    ];
+    let mut rows = Vec::new();
+    for c in clips {
+        let (done, events) = ok(&c.req, &env);
+        let p = probe(&done.path);
+        print_row(c.label, &p);
+        assert_eq!(p.codec, c.codec, "{}: codec", c.label);
+        assert!(c.pix_fmts.is_empty() || c.pix_fmts.contains(&p.pix_fmt.as_str()), "{}: pix_fmt {}", c.label, p.pix_fmt);
+        assert_eq!(p.frames, c.frames, "{}: frames", c.label);
+        assert_eq!(done.frames, c.frames);
+        let want = expected_size(false, &c.req.scale);
+        assert_eq!((p.w, p.h), want, "{}: size", c.label);
+        assert_eq!((done.width, done.height), want, "{}: reported size", c.label);
+        let dur = c.frames as f64 / c.req.fps as f64;
+        assert!((p.duration - dur).abs() < 0.1, "{}: duration {} vs {dur}", c.label, p.duration);
+        // progress is monotonic per phase order and ends in the encoding phase
+        let pcts: Vec<f32> = events
+            .iter()
+            .filter_map(|e| if let JobEvent::Progress { percent, .. } = e { Some(*percent) } else { None })
+            .collect();
+        assert!(pcts.windows(2).all(|w| w[1] + 0.01 >= w[0]), "{}: progress went backwards: {pcts:?}", c.label);
+        assert!(pcts.last().is_some_and(|p| *p >= 99.0), "{}: progress ended at {:?}", c.label, pcts.last());
+        println!("      {} warnings: {:?}", done.warnings.len(), done.warnings);
+        rows.push(c.label);
+    }
+
+    // 5 stills + 5 clips, no partials, no temp dirs
     let files = sc.out_files();
-    assert_eq!(files.len(), 5, "{files:?}");
+    assert_eq!(files.len(), 5 + rows.len(), "{files:?}");
     assert!(files.iter().all(|f| !f.to_string_lossy().contains(".partial")), "{files:?}");
     assert!(sc.leftovers().is_empty(), "temp leftovers: {:?}", sc.leftovers());
+}
+
+
+/// PSNR in dB between two equally sized buffers; infinite when identical.
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sse: u64 = a.iter().zip(b).map(|(&x, &y)| (x as i64 - y as i64).pow(2) as u64).sum();
+    if sse == 0 {
+        return f64::INFINITY;
+    }
+    let mse = sse as f64 / a.len() as f64;
+    10.0 * (255.0 * 255.0 / mse).log10()
+}
+
+/// Decodes a video to rgb24 frames through ffmpeg, streaming, and calls `f` on each.
+fn decode_rgb(path: &std::path::Path, w: usize, h: usize, mut f: impl FnMut(&[u8])) -> usize {
+    use std::io::Read;
+    let mut child = std::process::Command::new(we_grab_lib::ffmpeg::locate().expect("ffmpeg"))
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn decoder");
+    let mut out = child.stdout.take().unwrap();
+    let mut buf = vec![0u8; w * h * 3];
+    let mut n = 0;
+    while out.read_exact(&mut buf).is_ok() {
+        f(&buf);
+        n += 1;
+    }
+    let _ = child.wait();
+    n
+}
+
+struct SeamStats {
+    frames: usize,
+    adj01: f64,
+    adj_mean: f64,
+    adj_min: f64,
+    seam: f64,
+}
+
+fn seam_stats(path: &std::path::Path, w: usize, h: usize) -> SeamStats {
+    let (mut first, mut prev, mut adj01) = (Vec::new(), Vec::new(), f64::NAN);
+    let (mut sum, mut cnt, mut min) = (0.0f64, 0usize, f64::INFINITY);
+    let frames = decode_rgb(path, w, h, |fr| {
+        if first.is_empty() {
+            first = fr.to_vec();
+        } else {
+            let p = psnr(&prev, fr);
+            if cnt == 0 {
+                adj01 = p;
+            }
+            if p.is_finite() {
+                min = min.min(p);
+                sum += p;
+                cnt += 1;
+            }
+        }
+        prev.clear();
+        prev.extend_from_slice(fr);
+    });
+    SeamStats { frames, adj01, adj_mean: if cnt > 0 { sum / cnt as f64 } else { f64::INFINITY }, adj_min: min, seam: psnr(&prev, &first) }
+}
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn loop_seam() {
+    use jobs::*;
+    use we_grab_lib::job::{Format, Kind, Scale};
+
+    win::ensure_dpi_aware();
+    let expect_anim = std::env::var("WEGRAB_EXPECT_ANIMATION").as_deref() == Ok("1");
+    let sc = Scratch::new("seam");
+    let env = sc.env();
+
+    let mk = |format: Format, loop_fade: Option<f32>| {
+        let mut r = request(Kind::Clip, format, &sc.out());
+        r.duration_s = 4.0;
+        r.scale = Scale::Height { value: 720 };
+        r.loop_fade_s = loop_fade;
+        ok(&r, &env).0
+    };
+    // The MKV (FFV1) pair is the exact measurement: lossy codecs add their own frame-to-frame noise pattern, which
+    // depresses the PSNR between the first and the last frame (different GOP positions) but not between neighbours.
+    let looped = mk(Format::Mkv, Some(1.0));
+    let plain = mk(Format::Mkv, None);
+    let mp4 = mk(Format::Mp4, Some(1.0));
+    let (w, h) = (looped.width as usize, looped.height as usize);
+
+    let l = seam_stats(&looped.path, w, h);
+    let p = seam_stats(&plain.path, w, h);
+    let m = seam_stats(&mp4.path, w, h);
+    println!("mp4 loop: frames={} adjacent(0,1)={:.2} dB mean={:.2} min={:.2} seam(last,0)={:.2} dB (lossy codec noise included)", m.frames, m.adj01, m.adj_mean, m.adj_min, m.seam);
+    println!("mkv loop: frames={} adjacent(0,1)={:.2} dB adjacent mean={:.2} min={:.2} dB seam(last,0)={:.2} dB", l.frames, l.adj01, l.adj_mean, l.adj_min, l.seam);
+    println!("mkv none: frames={} adjacent(0,1)={:.2} dB adjacent mean={:.2} min={:.2} dB seam(last,0)={:.2} dB", p.frames, p.adj01, p.adj_mean, p.adj_min, p.seam);
+    assert_eq!(l.frames, 120);
+    assert_eq!(p.frames, 120);
+
+    if expect_anim {
+        assert!(l.adj_mean.is_finite(), "WEGRAB_EXPECT_ANIMATION=1 but every adjacent frame pair was identical");
+        // On the lossless pair the seam is one natural frame step, so the plan's bound holds: seam >= adjacent - 3 dB.
+        println!("seam vs adjacent(0,1): {:+.2} dB; vs min adjacent: {:+.2} dB; gain over no loop: {:+.2} dB", l.seam - l.adj01, l.seam - l.adj_min, l.seam - p.seam);
+        assert!(l.seam >= l.adj01 - 3.0, "seam {:.2} dB is more than 3 dB below the adjacent 0->1 step {:.2} dB", l.seam, l.adj01);
+        assert!(l.seam >= l.adj_min - 3.0, "seam {:.2} dB is more than 3 dB below the worst adjacent step {:.2} dB", l.seam, l.adj_min);
+        // The MP4 carries codec noise (first and last frame sit at different GOP positions): looser bound.
+        assert!(m.seam >= m.adj_mean - 10.0, "mp4 seam {:.2} dB vs mean adjacent {:.2} dB", m.seam, m.adj_mean);
+        assert!(l.seam > p.seam, "the crossfade must beat a hard cut ({:.2} dB vs {:.2} dB)", l.seam, p.seam);
+    } else {
+        println!("(seam assert skipped: set WEGRAB_EXPECT_ANIMATION=1)");
+    }
+    drop(sc);
+}
+
+/// ffmpeg processes whose command line mentions `needle`.
+fn ffmpeg_processes_with(needle: &str) -> usize {
+    let script = format!(
+        "@(Get-CimInstance Win32_Process | Where-Object {{ $_.Name -like 'ffmpeg*' -and $_.CommandLine -like '*{}*' }}).Count",
+        needle.replace('\'', "''")
+    );
+    let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).output().expect("powershell");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn cancel() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use jobs::*;
+    use we_grab_lib::job::{self, Format, JobEvent, Kind};
+
+    win::ensure_dpi_aware();
+    let sc = Scratch::new("cancel");
+    let env_of = || sc.env();
+    let marker = sc.root.file_name().unwrap().to_string_lossy().into_owned();
+
+    // (a) cancel 1.5 s into a 10 s recording; (b) cancel as soon as the encode stage starts
+    for (label, format, during_encoding) in [("recording", Format::Mp4, false), ("encoding", Format::Webm, true)] {
+        let mut req = request(Kind::Clip, format, &sc.out());
+        req.duration_s = if during_encoding { 2.0 } else { 10.0 };
+        let events: Arc<Mutex<Vec<JobEvent>>> = Arc::default();
+        let sink = events.clone();
+        let handle = job::spawn(req, env_of(), move |e| sink.lock().unwrap().push(e));
+
+        let started = Instant::now();
+        if during_encoding {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let encoding = events.lock().unwrap().iter().any(|e| matches!(e, JobEvent::Progress { phase: job::Phase::Encoding, .. }));
+                assert!(Instant::now() < deadline, "never reached the encoding phase");
+                if encoding {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(300)); // let ffmpeg start
+        } else {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        let t_cancel = Instant::now();
+        handle.cancel();
+        let child_gone_after = {
+            let mut waited = Duration::ZERO;
+            while handle.child_running() && waited < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+                waited += Duration::from_millis(10);
+            }
+            t_cancel.elapsed()
+        };
+        let still_running = handle.child_running();
+        handle.join();
+        let latency = t_cancel.elapsed();
+
+        let ev = events.lock().unwrap().clone();
+        println!("cancel during {label}: after {:?}, ffmpeg gone in {child_gone_after:?}, job ended in {latency:?}", started.elapsed());
+        assert!(matches!(ev.last(), Some(JobEvent::Cancelled)), "last event: {:?}", ev.last());
+        assert_eq!(ev.iter().filter(|e| matches!(e, JobEvent::Cancelled | JobEvent::Done { .. } | JobEvent::Failed { .. })).count(), 1);
+        assert!(!still_running, "the ffmpeg child is still registered");
+        assert!(latency < Duration::from_secs(5), "cancel took {latency:?}");
+        assert_eq!(ffmpeg_processes_with(&marker), 0, "an ffmpeg process of this job is still running");
+        assert!(sc.out_files().is_empty(), "files left in out: {:?}", sc.out_files());
+        assert!(sc.leftovers().is_empty(), "temp left: {:?}", sc.leftovers());
+    }
+}
+
+#[test]
+#[ignore = "needs a desktop session"]
+fn ffmpeg_missing() {
+    use jobs::*;
+    use we_grab_lib::error::ErrorKind;
+    use we_grab_lib::ffmpeg;
+    use we_grab_lib::job::{self, Format, JobEnv, JobError, Kind};
+
+    win::ensure_dpi_aware();
+    let saved = std::env::var_os("WEGRAB_FFMPEG");
+    std::env::set_var("WEGRAB_FFMPEG", r"C:\nope.exe");
+    let located = ffmpeg::locate();
+    let sc = Scratch::new("missing");
+    let env = JobEnv { ffmpeg: std::path::PathBuf::from(r"C:\nope.exe"), temp_root: sc.temp_root() };
+    let (res, events) = run(&request(Kind::Still, Format::Png, &sc.out()), &env);
+    match saved {
+        Some(v) => std::env::set_var("WEGRAB_FFMPEG", v),
+        None => std::env::remove_var("WEGRAB_FFMPEG"),
+    }
+
+    let e = located.expect_err("a bad WEGRAB_FFMPEG must not fall through to another ffmpeg");
+    assert_eq!(e.kind, ErrorKind::FfmpegMissing);
+    println!("locate: {} ({:?})", e.message, e.detail);
+    match res {
+        Err(JobError::Failed(e)) => assert_eq!(e.kind, ErrorKind::FfmpegMissing, "{e:?}"),
+        other => panic!("expected FfmpegMissing, got {other:?}"),
+    }
+    assert!(events.len() <= 1, "no capture work before the ffmpeg check: {events:?}");
+    assert!(sc.out_files().is_empty());
+    let _ = job::validate; // the validation path is covered by unit tests
+}
+
+/// Leaves a 3 s WebM and a PNG in `%TEMP%\wegrab-check\` to look at.
+#[test]
+#[ignore = "needs a desktop session"]
+fn check_samples() {
+    use jobs::*;
+    use we_grab_lib::job::{Format, Kind};
+
+    win::ensure_dpi_aware();
+    let sc = Scratch::new("samples");
+    let env = sc.env();
+    let keep = std::env::temp_dir().join("wegrab-check");
+    std::fs::create_dir_all(&keep).unwrap();
+    print_header();
+
+    let mut png = request(Kind::Still, Format::Png, &sc.out());
+    png.crop_icons = true;
+    let mut webm = request(Kind::Clip, Format::Webm, &sc.out());
+    webm.duration_s = 3.0;
+    for (name, req) in [("sample.png", png), ("sample.webm", webm)] {
+        let (done, _) = ok(&req, &env);
+        let dest = keep.join(name);
+        std::fs::copy(&done.path, &dest).unwrap();
+        print_row(name, &probe(&dest));
+        println!("      kept {}", dest.display());
+    }
 }

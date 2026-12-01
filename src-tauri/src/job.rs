@@ -1,6 +1,7 @@
 //! One capture job: discover the desktop, record or grab, encode, name and clean up. No Tauri here, so tests
 //! can drive it; the app wraps `spawn` and forwards the events.
 
+use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::capture::{FrameRef, Session, SessionOpts, Shared};
+use crate::capture::{CaptureStats, FrameRef, Session, SessionOpts, Shared};
 use crate::crop::{icon_free_rect, icons_local, to_capture_space, IconCrop, Rect};
-use crate::error::AppError;
-use crate::ffmpeg::{self, ChildSlot, Proc, StillSpec};
+use crate::error::{AppError, ErrorKind};
+use crate::ffmpeg::{self, ChildSlot, ClipSpec, Proc, StillSpec};
 use crate::naming;
+use crate::pacer;
 use crate::we;
 use crate::win::desktop::{self, CaptureTarget, TargetKind};
 use crate::win::{self, icons, monitors};
@@ -194,6 +196,12 @@ pub struct JobEnv {
 const ALLOWED_FPS: [u32; 3] = [24, 30, 60];
 const ALLOWED_GIF_FPS: [u32; 4] = [10, 20, 25, 50];
 const DISK_MARGIN: u64 = 512_000_000;
+/// While recording, the temp volume must keep at least this much free.
+const DISK_FLOOR: u64 = 256_000_000;
+/// Recording is 70 % of a clip's progress bar, encoding the rest.
+const CAPTURE_SHARE: f32 = 70.0;
+/// Of the encoding share, the GIF palette pass takes this part.
+const GIF_PALETTE_SHARE: f32 = 0.4;
 
 /// Rejects anything outside the ranges the UI offers.
 pub fn validate(req: &JobRequest) -> Result<(), AppError> {
@@ -360,20 +368,21 @@ struct Counters {
 struct Reporter<'a> {
     sink: &'a dyn Fn(JobEvent),
     started: Instant,
-    counters: Counters,
+    counters: Cell<Counters>,
 }
 
 impl Reporter<'_> {
     fn emit(&self, phase: Phase, frames: u64, frames_total: u64, percent: f32) {
+        let c = self.counters.get();
         (self.sink)(JobEvent::Progress {
             phase,
             elapsed_ms: self.started.elapsed().as_millis() as u64,
             frames,
             frames_total,
             percent: percent.clamp(0.0, 100.0),
-            repeated: self.counters.repeated,
-            late: self.counters.late,
-            dropped: self.counters.dropped,
+            repeated: c.repeated,
+            late: c.late,
+            dropped: c.dropped,
         });
     }
 }
@@ -463,6 +472,11 @@ impl JobHandle {
         self.thread.is_finished()
     }
 
+    /// True while an ffmpeg process started by this job is registered (not yet reaped).
+    pub fn child_running(&self) -> bool {
+        lock(&self.child).is_some()
+    }
+
     pub fn join(self) {
         let _ = self.thread.join();
     }
@@ -494,6 +508,9 @@ struct Prepared {
     stem: String,
     final_path: PathBuf,
     partial: PathBuf,
+    /// Output frames and extra recorded frames for the loop.
+    n: u64,
+    k: u64,
     need: DiskNeed,
     warnings: Vec<String>,
 }
@@ -559,7 +576,7 @@ fn prepare(req: &JobRequest, env: &JobEnv) -> Result<Prepared, AppError> {
     let need = disk_need(req.format, size, out_size, n, k);
     preflight_disk(&env.temp_root, &out_dir, need, win::free_bytes)?;
 
-    Ok(Prepared { target: d.target, screen_crop, stem, final_path, partial, need, warnings })
+    Ok(Prepared { target: d.target, screen_crop, stem, final_path, partial, n, k, need, warnings })
 }
 
 /// Waits for a frame taken after the crop was set (`seq >= 1`) for up to a second, else uses the newest.
@@ -599,7 +616,7 @@ pub fn run_blocking(
     child: &ChildSlot,
     sink: &dyn Fn(JobEvent),
 ) -> Result<JobDone, JobError> {
-    let mut rep = Reporter { sink, started: Instant::now(), counters: Counters::default() };
+    let mut rep = Reporter { sink, started: Instant::now(), counters: Cell::new(Counters::default()) };
     rep.emit(Phase::Preparing, 0, 0, 0.0);
     validate(req)?;
     check_cancel(cancel)?;
@@ -612,11 +629,11 @@ pub fn run_blocking(
 
     let result = match req.kind {
         Kind::Still => run_still(req, env, &prep, cancel, child, &mut rep, &mut warnings),
-        Kind::Clip => Err(AppError::invalid("Clips aren't implemented yet.").into()),
+        Kind::Clip => run_clip(req, env, &prep, cancel, child, &mut rep, &mut warnings, &mut cleanup),
     };
     let (width, height, frames) = result?;
 
-    rep.emit(Phase::Finalizing, frames, frames, 99.0);
+    rep.emit(Phase::Finalizing, frames, frames, 100.0);
     let path = finalize(&prep.partial, &prep.final_path, &prep.stem, req.format.ext())?;
     cleanup.run();
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -666,10 +683,194 @@ fn run_still(
     Ok((ow, oh, 1))
 }
 
+/// `%TEMP%\we-grab\job-<timestamp>-<pid>`, created fresh (a second job in the same second gets a suffix).
+fn make_job_dir(root: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let base = format!("job-{}-{}", win::local_timestamp(), std::process::id());
+    for i in 1u32.. {
+        let dir = root.join(if i == 1 { base.clone() } else { format!("{base}-{i}") });
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the counter is unbounded")
+}
+
+fn pct(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+/// Stage 1: records `total` paced frames into a lossless temp file. Returns the capture size and the stats.
+#[allow(clippy::too_many_arguments)]
+fn record(
+    req: &JobRequest,
+    env: &JobEnv,
+    prep: &Prepared,
+    tmp: &Path,
+    cancel: &Arc<AtomicBool>,
+    child: &ChildSlot,
+    rep: &Reporter,
+    warnings: &mut Vec<String>,
+) -> Result<(u32, u32), JobError> {
+    let total = prep.n + prep.k;
+    let period = Duration::from_nanos(1_000_000_000 / req.fps as u64);
+    let cap = start_capture(&prep.target, prep.screen_crop, Some(period / 2), cancel)?;
+    let Capture { session, shared, crop, warnings: cap_warnings } = cap;
+    warnings.extend(cap_warnings);
+    let (w, h) = (crop.w as u32, crop.h as u32);
+    check_cancel(cancel)?;
+
+    let args = ffmpeg::capture_args(w, h, req.fps, &tmp.join("capture.mkv"));
+    let mut proc = Proc::spawn(&env.ffmpeg, &args, true, false, child)?;
+    let mut stdin = proc.stdin.take().expect("stdin was requested");
+    let (tx, rx) = crossbeam_channel::bounded::<FrameRef>(shared.pool_cap());
+    let writer = std::thread::Builder::new()
+        .name("frame-writer".into())
+        .spawn(move || -> std::io::Result<()> {
+            for f in rx.iter() {
+                stdin.write_all(&f.buf)?;
+            }
+            Ok(()) // dropping `stdin` ends ffmpeg's input
+        })
+        .map_err(|e| AppError::new(ErrorKind::Io, format!("Couldn't start the frame writer: {e}")))?;
+
+    let tmp_drive = drive_of(tmp);
+    let mut last_poll = Instant::now();
+    let pace = pacer::run_pacer(&shared, req.fps, total, tx, |sent, stats| {
+        let CaptureStats { dropped, .. } = shared.stats();
+        rep.counters.set(Counters { repeated: stats.repeated, late: stats.late, dropped });
+        rep.emit(Phase::Capturing, sent, total, CAPTURE_SHARE * (sent as f32 / total as f32));
+        if last_poll.elapsed() >= Duration::from_secs(1) {
+            last_poll = Instant::now();
+            if let Ok(free) = win::free_bytes(tmp) {
+                if free < DISK_FLOOR {
+                    shared.fail(AppError::disk_full(&tmp_drive, prep.need.temp + DISK_FLOOR, free));
+                }
+            }
+        }
+    });
+
+    // `pace` consumed the sender, so the writer is draining its last frames and then closes ffmpeg's stdin.
+    let stopped = session.stop();
+    let written = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("the frame writer panicked")));
+    let exit = proc.wait(cancel, |_| {});
+    check_cancel(cancel)?;
+
+    let free = win::free_bytes(tmp).unwrap_or(0);
+    if !exit.success {
+        return Err(exit.error(|| AppError::disk_full(&tmp_drive, prep.need.temp, free)).into());
+    }
+    written?;
+    let stats = pace?;
+    stopped?;
+
+    let cs = shared.stats();
+    rep.counters.set(Counters { repeated: stats.repeated, late: stats.late, dropped: cs.dropped });
+    rep.emit(Phase::Capturing, stats.sent, total, CAPTURE_SHARE);
+    if cs.changes == 0 {
+        warnings.push("The wallpaper didn't change during the recording. Is it paused?".to_string());
+    }
+    let late = pct(stats.late, total);
+    if late > 2.0 {
+        warnings.push(format!(
+            "{late:.0}% of frames were repeated because encoding couldn't keep up. Try 30 fps or a smaller monitor."
+        ));
+    }
+    Ok((w, h))
+}
+
+/// One stage-2 ffmpeg run. Progress fills `span` percent of the bar starting at `base`; `palette` runs report
+/// 0 until the single palette frame appears.
+#[allow(clippy::too_many_arguments)]
+fn encode_pass(
+    req: &JobRequest,
+    env: &JobEnv,
+    prep: &Prepared,
+    args: &[String],
+    palette: bool,
+    (base, span): (f32, f32),
+    cancel: &Arc<AtomicBool>,
+    child: &ChildSlot,
+    rep: &Reporter,
+) -> Result<(), JobError> {
+    check_cancel(cancel)?;
+    let total = prep.n;
+    let mut proc = Proc::spawn(&env.ffmpeg, args, false, true, child)?;
+    let exit = proc.wait(cancel, |p| {
+        let frac = if palette { p.frame.min(1) as f32 } else { (p.frame as f32 / total as f32).min(1.0) };
+        rep.emit(Phase::Encoding, if palette { 0 } else { p.frame.min(total) }, total, base + span * frac);
+    });
+    check_cancel(cancel)?;
+    if !exit.success {
+        let out_dir = Path::new(&req.out_dir);
+        let free = win::free_bytes(out_dir).unwrap_or(0);
+        return Err(exit.error(|| AppError::disk_full(&drive_of(out_dir), prep.need.out, free)).into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_clip(
+    req: &JobRequest,
+    env: &JobEnv,
+    prep: &Prepared,
+    cancel: &Arc<AtomicBool>,
+    child: &ChildSlot,
+    rep: &mut Reporter,
+    warnings: &mut Vec<String>,
+    cleanup: &mut Cleanup,
+) -> Result<(u32, u32, u64), JobError> {
+    let tmp = make_job_dir(&env.temp_root).map_err(|e| {
+        let err = AppError::from(e);
+        AppError::new(err.kind, format!("Couldn't create the temp folder {}: {}", env.temp_root.display(), err.message))
+    })?;
+    cleanup.tmp = Some(tmp.clone());
+
+    let (w, h) = record(req, env, prep, &tmp, cancel, child, rep, warnings)?;
+
+    let capture = tmp.join("capture.mkv");
+    let palette = tmp.join("palette.png");
+    let scale = output_size(w, h, &req.scale);
+    let spec = ClipSpec {
+        format: req.format,
+        n: prep.n,
+        k: prep.k,
+        fps: req.fps,
+        scale,
+        crf: req.quality,
+        gif_colors: req.gif_colors,
+        gif_dither: req.gif_dither,
+        capture: &capture,
+        palette: &palette,
+        out: &prep.partial,
+    };
+    let passes = ffmpeg::encode_passes(&spec);
+    let encode_share = 100.0 - CAPTURE_SHARE;
+    let shares: Vec<(f32, f32)> = if passes.len() == 2 {
+        let a = encode_share * GIF_PALETTE_SHARE;
+        vec![(CAPTURE_SHARE, a), (CAPTURE_SHARE + a, encode_share - a)]
+    } else {
+        vec![(CAPTURE_SHARE, encode_share)]
+    };
+    rep.emit(Phase::Encoding, 0, prep.n, CAPTURE_SHARE);
+    for (i, (args, share)) in passes.iter().zip(shares).enumerate() {
+        let palette_pass = passes.len() == 2 && i == 0;
+        encode_pass(req, env, prep, args, palette_pass, share, cancel, child, rep)?;
+    }
+
+    let (ow, oh) = scale.unwrap_or((w, h));
+    Ok((ow, oh, prep.n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
 
     fn req(kind: Kind, format: Format) -> JobRequest {
         JobRequest {
@@ -709,6 +910,31 @@ mod tests {
         assert_eq!(output_size(2560, 1440, &Scale::Width { value: 2560 }), None);
         let (w, h) = output_size(2238, 1258, &Scale::Width { value: 320 }).unwrap();
         assert!(w % 2 == 0 && h % 2 == 0 && w == 320 && h == 180);
+    }
+
+    #[test]
+    fn job_dirs_are_unique_and_cleanup_removes_dir_and_partial() {
+        let root = std::env::temp_dir().join(format!("wegrab-jobdir-{}", std::process::id()));
+        let a = make_job_dir(&root).unwrap();
+        let b = make_job_dir(&root).unwrap();
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("job-"));
+        std::fs::write(a.join("capture.mkv"), b"x").unwrap();
+        let partial = root.join("out.partial.mp4");
+        std::fs::write(&partial, b"x").unwrap();
+        {
+            let _c = Cleanup { tmp: Some(a.clone()), partial: Some(partial.clone()) };
+        }
+        assert!(!a.exists() && !partial.exists(), "dropping the guard removes both");
+        assert!(b.exists(), "other job dirs are untouched");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_ffmpeg_fails_before_any_capture_work() {
+        let env = JobEnv { ffmpeg: PathBuf::from(r"C:\nope\ffmpeg.exe"), temp_root: std::env::temp_dir() };
+        let e = prepare(&req(Kind::Still, Format::Png), &env).err().unwrap();
+        assert_eq!(e.kind, ErrorKind::FfmpegMissing);
     }
 
     #[test]
