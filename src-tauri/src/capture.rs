@@ -215,7 +215,7 @@ pub fn sample_hash(bgra: &[u8], w: usize, h: usize) -> u64 {
 
 /// Copies a crop box out of the frame texture through a cached staging texture.
 #[derive(Default)]
-struct Readback {
+pub(crate) struct Readback {
     staging: Option<ID3D11Texture2D>,
     w: u32,
     h: u32,
@@ -224,6 +224,28 @@ struct Readback {
 impl Readback {
     /// `CopySubresourceRegion(crop)` â†’ `Map(READ)` â†’ copy `w*4` bytes per row (RowPitch may be padded) â†’ `Unmap`.
     fn copy(&mut self, frame: &Frame, crop: Rect, dst: &mut [u8]) -> windows::core::Result<()> {
+        let row = crop.w as usize * 4;
+        let h = crop.h as usize;
+        self.with_mapped(frame, crop, |src, pitch| {
+            if pitch == row {
+                dst[..row * h].copy_from_slice(&src[..row * h]);
+            } else {
+                for y in 0..h {
+                    dst[y * row..(y + 1) * row].copy_from_slice(&src[y * pitch..y * pitch + row]);
+                }
+            }
+        })
+    }
+
+    /// Copies `crop` into the staging texture, maps it and hands `f` the mapped bytes and the row pitch
+    /// (`RowPitch` may exceed `w * 4`). The mapping ends when `f` returns. The preview downsamples from here
+    /// without a full copy.
+    pub(crate) fn with_mapped<R>(
+        &mut self,
+        frame: &Frame,
+        crop: Rect,
+        f: impl FnOnce(&[u8], usize) -> R,
+    ) -> windows::core::Result<R> {
         let (w, h) = (crop.w as u32, crop.h as u32);
         if self.staging.is_none() || self.w != w || self.h != h {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -261,16 +283,10 @@ impl Readback {
             let row = w as usize * 4;
             let pitch = mapped.RowPitch as usize;
             let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h as usize - 1) + row);
-            if pitch == row {
-                dst[..row * h as usize].copy_from_slice(&src[..row * h as usize]);
-            } else {
-                for y in 0..h as usize {
-                    dst[y * row..(y + 1) * row].copy_from_slice(&src[y * pitch..y * pitch + row]);
-                }
-            }
+            let out = f(src, pitch);
             ctx.Unmap(staging, 0);
+            Ok(out)
         }
-        Ok(())
     }
 }
 
@@ -352,7 +368,7 @@ pub struct SessionOpts {
     pub min_interval: Option<Duration>,
 }
 
-fn settings(o: &SessionOpts, flags: Arc<Shared>, border: DrawBorderSettings) -> Settings<Arc<Shared>, Window> {
+fn settings<F>(o: &SessionOpts, flags: F, border: DrawBorderSettings) -> Settings<F, Window> {
     let interval = match o.min_interval {
         Some(d) if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) => {
             MinimumUpdateIntervalSettings::Custom(d)
@@ -388,19 +404,31 @@ pub struct Session {
     pub warnings: Vec<String>,
 }
 
+/// Starts a free-threaded capture of the target without a border. Windows builds that can't turn the border
+/// off get a second try with it on and a warning.
+pub(crate) fn start_handler<H>(
+    opts: &SessionOpts,
+    flags: H::Flags,
+    warnings: &mut Vec<String>,
+) -> Result<CaptureControl<H, CapErr>, AppError>
+where
+    H: GraphicsCaptureApiHandler<Error = CapErr> + Send + 'static,
+    H::Flags: Clone + Send,
+{
+    match H::start_free_threaded(settings(opts, flags.clone(), DrawBorderSettings::WithoutBorder)) {
+        Ok(c) => Ok(c),
+        Err(GraphicsCaptureApiError::GraphicsCaptureApiError(graphics_capture_api::Error::BorderConfigUnsupported)) => {
+            warnings.push("Windows draws a yellow border around the desktop while capturing on this version".to_string());
+            H::start_free_threaded(settings(opts, flags, DrawBorderSettings::Default)).map_err(map_start_error)
+        }
+        Err(e) => Err(map_start_error(e)),
+    }
+}
+
 impl Session {
     pub fn start(opts: &SessionOpts, shared: Arc<Shared>) -> Result<Session, AppError> {
         let mut warnings = Vec::new();
-        let first = RecordHandler::start_free_threaded(settings(opts, shared.clone(), DrawBorderSettings::WithoutBorder));
-        let control = match first {
-            Ok(c) => c,
-            Err(GraphicsCaptureApiError::GraphicsCaptureApiError(graphics_capture_api::Error::BorderConfigUnsupported)) => {
-                warnings.push("Windows draws a yellow border around the desktop while capturing on this version".to_string());
-                RecordHandler::start_free_threaded(settings(opts, shared.clone(), DrawBorderSettings::Default))
-                    .map_err(map_start_error)?
-            }
-            Err(e) => return Err(map_start_error(e)),
-        };
+        let control = start_handler::<RecordHandler>(opts, shared.clone(), &mut warnings)?;
         Ok(Session { control: Some(control), shared, warnings })
     }
 
