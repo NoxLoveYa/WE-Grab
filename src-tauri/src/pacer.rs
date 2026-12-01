@@ -1,7 +1,7 @@
-﻿//! Turns WGC's uneven frame arrivals into a steady stream: one frame per tick of a wall clock.
+//! Turns WGC's uneven frame arrivals into a steady stream: one frame per tick of a wall clock.
 //!
 //! The pacer sends an `Arc` to the newest frame on every tick. A tick with no new frame repeats the last one
-//! (free), and surplus arrivals are simply never sent. So `duration Ã— fps` ticks give exactly that many frames.
+//! (free), and surplus arrivals are simply never sent. So `duration × fps` ticks give exactly that many frames.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};

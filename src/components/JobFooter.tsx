@@ -1,6 +1,5 @@
 import type { Phase } from "../api";
-import { estimate, estimateLine } from "../format";
-import { currentMonitor, useStore } from "../store";
+import { useStore } from "../store";
 import { Toast } from "./Toast";
 
 const PHASE: Record<Phase, string> = {
@@ -10,12 +9,10 @@ const PHASE: Record<Phase, string> = {
   finalizing: "Saving",
 };
 
-/** Progress while a job runs, the size estimate otherwise. The toast floats above it. */
+/** Progress while a job runs (the size estimate lives in the Output panel). The toast floats above it. */
 export function JobFooter() {
   const job = useStore((s) => s.job);
   const running = useStore((s) => s.running);
-  const settings = useStore((s) => s.settings);
-  const mon = useStore((s) => currentMonitor(s));
 
   let body = null;
   if (running) {
@@ -36,8 +33,6 @@ export function JobFooter() {
         </div>
       </div>
     );
-  } else if (settings && mon) {
-    body = <small className="footer-est">{estimateLine(settings, estimate(settings, mon))}</small>;
   }
 
   return (

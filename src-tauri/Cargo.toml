@@ -51,3 +51,7 @@ opt-level = 2
 [dev-dependencies]
 # PNG output for the live tests' check images.
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# single-instance is only wired up in release builds (see lib.rs), so debug builds see it as unused.
+[lints.cargo]
+unused_dependencies = "allow"

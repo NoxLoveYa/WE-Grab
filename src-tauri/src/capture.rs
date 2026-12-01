@@ -1,8 +1,8 @@
-﻿//! Windows.Graphics.Capture on the desktop window: GPU crop into a cached staging texture, a frame pool and
+//! Windows.Graphics.Capture on the desktop window: GPU crop into a cached staging texture, a frame pool and
 //! a handler that never blocks the capture thread.
 //!
-//! Flow: `Session::start` â†’ `Shared::wait_first_frame` (frame size) â†’ the caller computes a crop and calls
-//! `Shared::set_crop` â†’ frames now land in `Shared::latest` for the pacer.
+//! Flow: `Session::start` → `Shared::wait_first_frame` (frame size) → the caller computes a crop and calls
+//! `Shared::set_crop` → frames now land in `Shared::latest` for the pacer.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -34,7 +34,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// `K = clamp(256 MB / frame_bytes, 4, 32)` buffers: at most about 250 MB in flight. Decimal MB, which
-/// reproduces the plan's examples (2560Ã—1440 â†’ 17, 3840Ã—2160 â†’ 7).
+/// reproduces the plan's examples (2560×1440 → 17, 3840×2160 → 7).
 pub fn pool_size_for(frame_bytes: usize) -> usize {
     (256_000_000 / frame_bytes.max(1)).clamp(4, 32)
 }
@@ -193,7 +193,7 @@ impl Shared {
     }
 }
 
-/// FNV-1a over a 32Ã—32 grid of pixels: a cheap "did anything move" signal.
+/// FNV-1a over a 32×32 grid of pixels: a cheap "did anything move" signal.
 pub fn sample_hash(bgra: &[u8], w: usize, h: usize) -> u64 {
     const GRID: usize = 32;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -222,7 +222,7 @@ pub(crate) struct Readback {
 }
 
 impl Readback {
-    /// `CopySubresourceRegion(crop)` â†’ `Map(READ)` â†’ copy `w*4` bytes per row (RowPitch may be padded) â†’ `Unmap`.
+    /// `CopySubresourceRegion(crop)` → `Map(READ)` → copy `w*4` bytes per row (RowPitch may be padded) → `Unmap`.
     fn copy(&mut self, frame: &Frame, crop: Rect, dst: &mut [u8]) -> windows::core::Result<()> {
         let row = crop.w as usize * 4;
         let h = crop.h as usize;
