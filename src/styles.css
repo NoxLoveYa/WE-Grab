@@ -255,10 +255,15 @@ button.link:hover:not(:disabled) { box-shadow: none; text-decoration: underline;
 .mon img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .mon[aria-pressed="true"] { border-color: var(--accent); box-shadow: var(--glow); }
 .mon .mon-tag { position: absolute; left: 6px; bottom: 6px; padding: 1px 6px; font-size: 11px; background: rgba(9,11,14,0.72); border-radius: 2px; }
-.mon .badge { position: absolute; right: 6px; top: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--warn); background: rgba(9,11,14,0.72); border-radius: 2px; }
+.mon .badges { position: absolute; right: 6px; top: 6px; display: flex; gap: 4px; }
+.mon .badge { padding: 1px 6px; font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--warn); background: rgba(9,11,14,0.72); border-radius: 2px; }
+.mon .mon-empty { height: 100%; display: grid; place-items: center; padding: 0 8px; color: var(--faint); text-align: center; }
+.mon:disabled { opacity: 1; cursor: default; }
+.mon:disabled:not([aria-pressed="true"]) { opacity: 0.5; }
 .mon .crop { position: absolute; border: 1px dashed var(--accent); pointer-events: none; }
 .mon .busy { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,0.45); color: var(--accent); font-weight: 600; }
-.mon-info { margin-top: 10px; color: var(--dim); }
+.mon-info { margin: 10px 0 0; color: var(--dim); text-align: center; }
+.mon-info.warn { color: var(--warn); }
 .seg { display: inline-flex; gap: 0; }
 .seg button { border-radius: 0; }
 .seg button:first-child { border-radius: var(--r) 0 0 var(--r); }
@@ -268,7 +273,30 @@ button.link:hover:not(:disabled) { box-shadow: none; text-decoration: underline;
 .folder input { min-width: 0; color: var(--dim); }
 .estimate { grid-column: 1 / -1; color: var(--dim); font-variant-numeric: tabular-nums; }
 .estimate .warn { color: var(--warn); }
-.footer .job { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; align-items: center; }
+.footer .job { display: flex; align-items: center; gap: 12px; min-height: 18px; }
+.footer .job small { color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.footer .job .progress { flex: 1; min-width: 80px; }
+.footer-est { display: block; min-height: 18px; color: var(--dim); font-variant-numeric: tabular-nums; }
+
+/* WE-Grab additions to the shared form grid */
+input[type="range"]:disabled { opacity: 0.4; cursor: default; }
+input[type="range"]:disabled::-webkit-slider-thumb { background: var(--dim); box-shadow: none; }
+fieldset.params { min-width: 0; margin: 12px 0 0; padding: 0; border: 0; }
+fieldset.params:disabled { opacity: 0.5; }
+.params .field { display: flex; flex-direction: column; gap: 6px; color: var(--dim); font-size: 12px; }
+.params .field.wide { grid-column: 1 / -1; }
+.params .tgl { flex-direction: row; align-items: center; justify-content: space-between; gap: 16px; cursor: pointer; }
+.params .tgl span { display: flex; flex-direction: column; gap: 2px; }
+.params .tgl b { color: var(--text); font-weight: 500; }
+.params .tgl small { color: var(--faint); font-size: 11px; }
+.params input[type="number"] { width: 100%; }
+.banner.error.static { cursor: default; }
+.banner .line { display: block; }
+.banner details { margin-top: 6px; color: var(--dim); }
+.banner details summary { cursor: pointer; }
+.banner pre { margin: 6px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; font: 11px/1.4 "Cascadia Mono", Consolas, monospace; color: var(--dim); }
+.modal h2 .ver { margin-left: 6px; color: var(--faint); font-size: 12px; font-weight: 400; }
+.modal .url { color: var(--text); }
 
 /* ---------- small windows (the window can't go below 760x560) ---------- */
 @media (max-width: 860px) {

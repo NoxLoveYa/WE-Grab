@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useStore } from "../store";
+import { currentMonitor, useStore } from "../store";
 import { Popover } from "./Popover";
 
 const win = getCurrentWindow();
@@ -24,7 +24,12 @@ function Setting({ title, hint, on, onToggle }: { title: string; hint: string; o
 }
 
 function Settings() {
-  const { livePreview, openWhenDone, setLivePreview, setOpenWhenDone, setAbout } = useStore();
+  const livePreview = useStore((s) => s.settings?.livePreview ?? true);
+  const openWhenDone = useStore((s) => s.settings?.openWhenDone ?? true);
+  const update = useStore((s) => s.update);
+  const setAbout = useStore((s) => s.setAbout);
+  const setLivePreview = (on: boolean) => update({ livePreview: on });
+  const setOpenWhenDone = (on: boolean) => update({ openWhenDone: on });
   const [open, setOpen] = useState(false);
 
   return (
@@ -68,8 +73,19 @@ function Settings() {
 const STATUS = { idle: "Idle", capturing: "Capturing", encoding: "Encoding", saving: "Saving" } as const;
 
 export function TitleBar() {
-  const { running, phase, kind, durationS, toggleRun } = useStore();
+  const running = useStore((s) => s.running);
+  const phase = useStore((s) => s.job?.phase);
+  const kind = useStore((s) => s.settings?.kind ?? "clip");
+  const durationS = useStore((s) => s.settings?.durationS ?? 10);
+  const desktop = useStore((s) => s.desktop);
+  const hasMonitor = useStore((s) => currentMonitor(s) !== null);
+  const start = useStore((s) => s.start);
+  const cancel = useStore((s) => s.cancel);
   const [maximized, setMaximized] = useState(false);
+
+  const status: keyof typeof STATUS = !running ? "idle" : phase === "encoding" ? "encoding" : phase === "finalizing" ? "saving" : "capturing";
+  // Recording needs a desktop to read, ffmpeg to encode, WE to show something and a way to capture.
+  const ready = !!desktop && !!desktop.ffmpeg && hasMonitor && desktop.weRunning && desktop.captureSupported;
 
   useEffect(() => {
     const sync = () => win.isMaximized().then(setMaximized);
@@ -85,11 +101,11 @@ export function TitleBar() {
       <div className="brand">
         <span className={`dot${running ? " live" : ""}`} />
         <span className="name">WE-Grab</span>
-        <span className={`status${running ? " live-text" : ""}`}>{STATUS[phase]}</span>
+        <span className={`status${running ? " live-text" : ""}`}>{STATUS[status]}</span>
       </div>
       <div className="actions">
         <Settings />
-        <button className={running ? "danger" : "primary"} onClick={toggleRun}>
+        <button className={running ? "danger" : "primary"} disabled={!running && !ready} onClick={running ? cancel : start}>
           {running ? "Cancel" : kind === "still" ? "Capture" : `Record ${durationS} s`}
         </button>
       </div>
