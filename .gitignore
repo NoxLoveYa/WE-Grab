@@ -6,6 +6,13 @@ src-tauri/binaries/ffmpeg-*.exe
 src-tauri/binaries/.ffmpeg-version
 # written by scripts/fetch-ffmpeg.ps1 for the local dev build only (it describes that build, not the release one)
 src-tauri/licenses/ffmpeg-build-README.txt
+# copied in by the release workflow from the CI ffmpeg build (ffmpeg-LICENSE.txt itself is committed)
+src-tauri/licenses/x264-*
+src-tauri/licenses/libvpx-*
+src-tauri/licenses/libwebp-*
+src-tauri/licenses/zlib-*
+# local ffmpeg builds (ci/ffmpeg/build.sh)
+ffmpeg-out/
 tools/
 portable
 .openchamber

@@ -1,0 +1,208 @@
+name: release
+
+# Tag `v*` (or Run workflow): build the minimal ffmpeg (ffmpeg.yml), then build, test and package WE-Grab with it.
+# A tag push also creates a DRAFT GitHub release with the installer, the portable zip, the exact ffmpeg sources and
+# SHA256SUMS.txt. Run workflow only uploads the same files as artifacts.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      no-cache:
+        description: Rebuild ffmpeg from source even when a cached build exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg.yml
+    with:
+      no-cache: ${{ inputs.no-cache == true }}
+
+  build:
+    name: Build, test and package
+    needs: ffmpeg
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      # `npm run tauri` runs scripts/fetch-ffmpeg.ps1 first; this keeps it from replacing the CI-built ffmpeg.
+      WEGRAB_SKIP_FFMPEG_FETCH: '1'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tauri = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $npm = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $cargo = [regex]::Match((Get-Content -Raw src-tauri/Cargo.toml), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          Write-Host "tauri.conf.json $tauri, package.json $npm, Cargo.toml $cargo"
+          if ($tauri -ne $npm -or $tauri -ne $cargo) { throw 'The three version numbers differ.' }
+          "VERSION=$tauri" >> $env:GITHUB_ENV
+          # Test tags (v0.0.0-ci.N) are exempt: they exist to exercise this workflow.
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -notmatch '^v0\.0\.0-ci\.') {
+            if ($env:REF_NAME -ne "v$tauri") { throw "Tag $($env:REF_NAME) does not match version $tauri." }
+          }
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: npm ci
+        run: npm ci
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-minimal
+          path: ffmpeg-minimal
+
+      - name: Use the CI-built ffmpeg as the sidecar and bundle the license texts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/binaries | Out-Null
+          Copy-Item ffmpeg-minimal/ffmpeg.exe src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
+          Copy-Item ffmpeg-minimal/licenses/* src-tauri/licenses/ -Force
+          $sha = (Get-FileHash src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash.ToLower()
+          "FFMPEG_SHA256=$sha" >> $env:GITHUB_ENV
+          Write-Host "ffmpeg.exe $sha"
+          Get-ChildItem src-tauri/licenses | Select-Object Name, Length
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            src-tauri/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Versions
+        run: |
+          rustc --version
+          cargo --version
+          node --version
+
+      - name: Type check and build the frontend
+        run: npm run build
+
+      - name: Unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      # Remaps the build paths and fails if we-grab.exe still contains the runner's user name or the checkout path.
+      - name: Build the exe and the installer
+        shell: pwsh
+        run: scripts/build-release.ps1
+
+      - name: Package the portable zip
+        shell: pwsh
+        run: scripts/package-portable.ps1
+
+      - name: Collect the release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          $bundle = 'src-tauri/target/release/bundle'
+          Copy-Item "$bundle/nsis/WE-Grab_${env:VERSION}_x64-setup.exe" release/
+          Copy-Item "$bundle/portable/WE-Grab_${env:VERSION}_x64-portable.zip" release/
+          Copy-Item ffmpeg-minimal/ffmpeg-sources-*.tar.xz release/
+          Get-ChildItem release | Select-Object Name, Length
+
+      - name: Check the release files
+        shell: pwsh
+        run: |
+          scripts/check-release.ps1 `
+            -Portable "release/WE-Grab_${env:VERSION}_x64-portable.zip" `
+            -Installer "release/WE-Grab_${env:VERSION}_x64-setup.exe" -RequireInstaller `
+            -Sources (Get-ChildItem release/ffmpeg-sources-*.tar.xz).FullName `
+            -FfmpegSha256 $env:FFMPEG_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: SHA256SUMS.txt
+        shell: bash
+        working-directory: release
+        run: |
+          sha256sum -b -- *.exe *.zip *.tar.xz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Write the release notes
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ffmpegVersion = ((& ffmpeg-minimal/ffmpeg.exe -hide_banner -version | Select-Object -First 1) -split ' ')[2]
+          $notes = (Get-Content -Raw .github/release-notes.md) `
+            -replace '\{\{VERSION\}\}', $env:VERSION `
+            -replace '\{\{TAG\}\}', $env:TAG `
+            -replace '\{\{FFMPEG\}\}', $ffmpegVersion `
+            -replace '\{\{FFMPEG_SHA256\}\}', $env:FFMPEG_SHA256
+          New-Item -ItemType Directory -Force notes | Out-Null
+          [System.IO.File]::WriteAllText("$PWD/notes/release-notes.md", $notes, (New-Object System.Text.UTF8Encoding $false))
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: release
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: notes/release-notes.md
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Draft GitHub release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: notes
+
+      - name: Verify the downloaded files
+        working-directory: release
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" release/* --draft --verify-tag "${prerelease[@]}" \
+            --title "WE-Grab ${TAG#v}" --notes-file notes/release-notes.md

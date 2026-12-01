@@ -30,6 +30,14 @@ $StampPrefix = "$Version $Sha"
 
 function Get-Sha256([string]$Path) { (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant() }
 
+# Release builds (.github/workflows/release.yml) put the minimal CI-built ffmpeg in place themselves, and `npm run tauri`
+# runs this script first: with this variable set it only checks that the sidecar is there and leaves it alone.
+if ($env:WEGRAB_SKIP_FFMPEG_FETCH -eq '1') {
+    if (-not (Test-Path $Bin)) { throw "WEGRAB_SKIP_FFMPEG_FETCH is set but $Bin does not exist." }
+    Write-Host 'WEGRAB_SKIP_FFMPEG_FETCH is set: keeping the ffmpeg sidecar as it is.'
+    exit 0
+}
+
 if (-not $Force -and (Test-Path $Bin) -and (Test-Path $Probe) -and (Test-Path $Stamp)) {
     $parts = @((Get-Content -Raw $Stamp).Trim() -split '\s+')
     if ($parts.Count -eq 3 -and "$($parts[0]) $($parts[1])" -eq $StampPrefix -and $parts[2] -eq (Get-Sha256 $Bin)) {
