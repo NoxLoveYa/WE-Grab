@@ -1,3 +1,7 @@
+pub mod crop;
+pub mod error;
+pub mod win;
+
 use tauri::{AppHandle, Manager};
 
 fn show_main(app: &AppHandle) {
@@ -9,6 +13,9 @@ fn show_main(app: &AppHandle) {
 }
 
 pub fn run() {
+    // The manifest sets this for the real app; calling it keeps every entry point (tests, tools) consistent.
+    win::ensure_dpi_aware();
+
     let builder = tauri::Builder::default();
     // A second launch should surface the running window. Debug builds skip this so `tauri dev`
     // still works while an installed copy is running.
